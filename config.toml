@@ -1,0 +1,66 @@
+# HandCheck configuration (v1)
+# All thresholds apply to grayscale frames sampled at `fps` and scaled to `width` px.
+
+[sampling]
+# Fixed sampling rate in frames per second.
+fps = 5.0
+# Target frame width in pixels for exposure, idle, shake, and hashing.
+width = 320
+# Higher target width for blur detection (capped at source width so small clips are not upscaled).
+blur_width = 960
+
+[processing]
+# Maximum number of videos to process in parallel. 0 = number of available CPU cores.
+max_workers = 0
+
+[blur]
+# Minimum resolution-independent re-blur sharpness ratio (scaled x10) on cropped, normalized frames.
+# Sharp clips on smooth backgrounds in TUNE stay >= 17.0; blurry clips approach ~10.0.
+min_laplacian_var = 17.0
+# Minimum contiguous flagged duration (seconds) to emit a blur range.
+min_duration_secs = 0.4
+
+[exposure]
+# Mean grayscale brightness (0..255) below which a frame is flagged as too dark.
+min_mean_brightness = 40.0
+# Mean grayscale brightness (0..255) above which a frame is flagged as overexposed.
+max_mean_brightness = 215.0
+# Pixel intensity <= this value counts as dark-clipped.
+dark_pixel_threshold = 8
+# Pixel intensity >= this value counts as bright-clipped.
+bright_pixel_threshold = 247
+# Maximum allowed fraction (0.0..1.0) of dark-clipped pixels before flagging darkness.
+max_dark_clipped_ratio = 0.65
+# Maximum allowed fraction (0.0..1.0) of bright-clipped pixels before flagging overexposure.
+max_bright_clipped_ratio = 0.50
+# Minimum contiguous flagged duration (seconds) to emit an exposure range.
+min_duration_secs = 0.4
+
+[shake]
+# Minimum consecutive-frame Mean Absolute Difference (MAD, 0..255) on normalized frames.
+min_mad = 10.0
+# Rolling 1-second MAD standard deviation above which motion is classified as shake
+# rather than a smooth steady pan.
+min_mad_std = 1.5
+# Extreme MAD threshold: motion above this is flagged as shake even if MAD is steady.
+max_steady_mad = 45.0
+# Minimum contiguous flagged duration (seconds) to emit a shake range.
+min_duration_secs = 0.8
+
+[idle]
+# Consecutive-frame MAD below this value (on normalized frames) indicates near-static frames.
+max_mad = 2.0
+# Minimum contiguous static duration (seconds) to flag as idle/frozen.
+min_duration_secs = 2.0
+
+[duplicate]
+# Maximum average 64-bit dHash Hamming distance (0..64) to flag two videos as near-identical.
+max_hamming_distance = 6.0
+# Minimum sharpness (Laplacian variance) ratio between two videos to count as duplicates.
+# Prevents a heavily blurred copy from matching a sharp original.
+min_sharpness_ratio = 0.50
+
+[verdict]
+# Usable fraction (usable_seconds / duration) thresholds for PASS / REVIEW / FAIL.
+pass_min_usable_ratio = 0.85
+review_min_usable_ratio = 0.50

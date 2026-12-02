@@ -1,0 +1,200 @@
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Copy)]
+pub struct VideoMeta {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub duration_secs: f64,
+    pub frame_count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeOutput {
+    #[serde(default)]
+    streams: Vec<FfprobeStream>,
+    format: Option<FfprobeFormat>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeStream {
+    width: Option<u32>,
+    height: Option<u32>,
+    duration: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeFormat {
+    duration: Option<String>,
+}
+
+/// Verify that `ffmpeg` and `ffprobe` are available on PATH.
+pub fn check_tools() -> Result<()> {
+    for tool in ["ffmpeg", "ffprobe"] {
+        let status = Command::new(tool)
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .with_context(|| {
+                format!(
+                    "Required tool `{tool}` not found or not executable. Please install ffmpeg/ffprobe and ensure it is on PATH."
+                )
+            })?;
+        if !status.success() {
+            bail!("`{tool} -version` exited with status {status}");
+        }
+    }
+    Ok(())
+}
+
+/// Probe source dimensions and duration using `ffprobe`.
+pub fn probe_video(path: &Path) -> Result<(u32, u32, Option<f64>)> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height,duration",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .output()
+        .with_context(|| format!("Failed to invoke ffprobe on {}", path.display()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("ffprobe failed for {}: {}", path.display(), stderr.trim());
+    }
+
+    let parsed: FfprobeOutput = serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("Invalid ffprobe JSON for {}", path.display()))?;
+
+    let stream = parsed
+        .streams
+        .first()
+        .ok_or_else(|| anyhow!("No video stream found in {}", path.display()))?;
+
+    let width = stream
+        .width
+        .ok_or_else(|| anyhow!("Missing video width in {}", path.display()))?;
+    let height = stream
+        .height
+        .ok_or_else(|| anyhow!("Missing video height in {}", path.display()))?;
+
+    let duration = parsed
+        .format
+        .and_then(|f| f.duration)
+        .or_else(|| stream.duration.clone())
+        .and_then(|d| d.parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d > 0.0);
+
+    Ok((width, height, duration))
+}
+
+/// Stream grayscale frames one by one from `ffmpeg` stdout using a single reusable buffer.
+/// Decodes at `min(blur_width, src_w).max(base_width)` so blur can run at higher resolution
+/// while other checks downsample in memory to `base_width`.
+pub fn stream_grayscale_frames<F>(
+    path: &Path,
+    target_fps: f64,
+    base_width: u32,
+    blur_width: u32,
+    mut on_frame: F,
+) -> Result<VideoMeta>
+where
+    F: FnMut(&[u8], u32, u32) -> Result<()>,
+{
+    let (src_w, src_h, probed_duration) = probe_video(path)?;
+    anyhow::ensure!(src_w > 0 && src_h > 0, "Invalid video dimensions");
+
+    let target_width = blur_width.min(src_w).max(base_width);
+    // Compute proportional even height so ffmpeg scaling matches our exact buffer size.
+    let raw_h = (src_h as f64 * target_width as f64 / src_w as f64).round() as u32;
+    let target_height = (raw_h & !1).max(2);
+    let frame_bytes = (target_width as usize) * (target_height as usize);
+
+    let vf = format!("fps={target_fps},scale={target_width}:{target_height}");
+    let mut child = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-vf", &vf, "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("Failed to spawn ffmpeg for {}", path.display()))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("Failed to capture ffmpeg stdout"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("Failed to capture ffmpeg stderr"))?;
+
+    // Drain stderr on a helper thread to avoid pipe deadlock on large errors.
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = stderr.read_to_string(&mut buf);
+        buf
+    });
+
+    let mut buf = vec![0u8; frame_bytes];
+    let mut frame_count = 0_usize;
+    loop {
+        let mut read_so_far = 0;
+        while read_so_far < frame_bytes {
+            let n = stdout
+                .read(&mut buf[read_so_far..])
+                .with_context(|| format!("Error reading ffmpeg stdout for {}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            read_so_far += n;
+        }
+        if read_so_far < frame_bytes {
+            break;
+        }
+        on_frame(&buf, target_width, target_height)?;
+        frame_count += 1;
+    }
+
+    let status = child
+        .wait()
+        .with_context(|| format!("Failed waiting for ffmpeg on {}", path.display()))?;
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+
+    if !status.success() {
+        bail!(
+            "ffmpeg failed for {} ({}): {}",
+            path.display(),
+            status,
+            stderr_text.trim()
+        );
+    }
+
+    if frame_count == 0 {
+        bail!("No frames decoded from {}", path.display());
+    }
+
+    let duration_secs = probed_duration.unwrap_or_else(|| frame_count as f64 / target_fps);
+
+    Ok(VideoMeta {
+        width: target_width,
+        height: target_height,
+        fps: target_fps,
+        duration_secs,
+        frame_count,
+    })
+}

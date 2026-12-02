@@ -1,0 +1,160 @@
+pub mod checks;
+pub mod config;
+pub mod ffmpeg;
+pub mod report;
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
+
+use crate::checks::{detect_duplicates, StreamingAnalyzer, VideoAnalysis};
+use crate::config::Config;
+
+const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "avi", "webm", "m4v", "ogv"];
+
+pub fn collect_video_files(input: &Path) -> Result<Vec<PathBuf>> {
+    if !input.exists() {
+        bail!("Input path does not exist: {}", input.display());
+    }
+
+    if input.is_file() {
+        return Ok(vec![input.to_path_buf()]);
+    }
+
+    let mut files = Vec::new();
+    collect_recursive(input, &mut files)?;
+    files.sort();
+
+    if files.is_empty() {
+        bail!("No video files found in {}", input.display());
+    }
+    Ok(files)
+}
+
+fn collect_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("Failed to read directory: {}", dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_recursive(&path, out)?;
+        } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            if VIDEO_EXTENSIONS
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+            {
+                out.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn analyze_single_file(path: &Path, label: String, cfg: &Config) -> Result<VideoAnalysis> {
+    analyze_single_file_with_options(path, label, cfg, false, false, false)
+}
+
+pub fn analyze_single_file_with_explain(
+    path: &Path,
+    label: String,
+    cfg: &Config,
+    explain: bool,
+) -> Result<VideoAnalysis> {
+    analyze_single_file_with_options(path, label, cfg, explain, false, false)
+}
+
+pub fn analyze_single_file_with_options(
+    path: &Path,
+    label: String,
+    cfg: &Config,
+    explain: bool,
+    experimental_blur: bool,
+    experimental_shake: bool,
+) -> Result<VideoAnalysis> {
+    let mut analyzer =
+        StreamingAnalyzer::with_options(cfg, explain, experimental_blur, experimental_shake);
+    let blur_w = if experimental_blur || explain {
+        cfg.sampling.blur_width
+    } else {
+        cfg.sampling.width
+    };
+    let meta = ffmpeg::stream_grayscale_frames(
+        path,
+        cfg.sampling.fps,
+        cfg.sampling.width,
+        blur_w,
+        |frame, w, h| {
+            analyzer.push_frame(frame, w as usize, h as usize);
+            Ok(())
+        },
+    )?;
+    Ok(analyzer.finish(label, meta.fps, meta.duration_secs))
+}
+
+pub fn run_check(input: &Path, out_dir: &Path, cfg: &Config) -> Result<Vec<VideoAnalysis>> {
+    run_check_with_options(input, out_dir, cfg, false)
+}
+
+pub fn run_check_with_options(
+    input: &Path,
+    out_dir: &Path,
+    cfg: &Config,
+    explain: bool,
+) -> Result<Vec<VideoAnalysis>> {
+    run_check_full(input, out_dir, cfg, explain, false, false, false)
+}
+
+pub fn run_check_full(
+    input: &Path,
+    out_dir: &Path,
+    cfg: &Config,
+    explain: bool,
+    experimental_blur: bool,
+    experimental_shake: bool,
+    skip_duplicates: bool,
+) -> Result<Vec<VideoAnalysis>> {
+    ffmpeg::check_tools()?;
+    let files = collect_video_files(input)?;
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(cfg.effective_workers())
+        .build()
+        .context("Failed to build rayon thread pool")?;
+
+    let mut analyses: Vec<VideoAnalysis> = pool.install(|| {
+        files
+            .par_iter()
+            .map(|path| {
+                let label = if input.is_dir() {
+                    path.strip_prefix(input)
+                        .unwrap_or(path)
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                } else {
+                    path.file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                analyze_single_file_with_options(
+                    path,
+                    label,
+                    cfg,
+                    explain,
+                    experimental_blur,
+                    experimental_shake,
+                )
+            })
+            .collect::<Result<Vec<VideoAnalysis>>>()
+    })?;
+
+    if !skip_duplicates {
+        detect_duplicates(&mut analyses, cfg);
+    } else {
+        analyses.sort_by(|a, b| a.file.cmp(&b.file));
+    }
+    report::write_reports(out_dir, &analyses, explain)?;
+    Ok(analyses)
+}

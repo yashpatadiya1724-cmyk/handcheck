@@ -1,0 +1,18 @@
+{
+  "steady.mp4": {
+    "blur": false,
+    "darkness": false,
+    "overexposure": false,
+    "shake": false,
+    "idle": false
+  },
+  "shaky.mp4": {
+    "shake": true
+  },
+  "dark.mp4": {
+    "darkness": true
+  },
+  "blurry.mp4": {
+    "blur": true
+  }
+}
