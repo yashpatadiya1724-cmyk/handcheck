@@ -834,7 +834,7 @@ impl<'a> StreamingAnalyzer<'a> {
 /// Infer a LeRobot camera key from a relative path (e.g. `videos/chunk-000/observation.images.top/episode_000000.mp4`),
 /// falling back to `"default"` for flat folders.
 fn stream_group_key(file: &str) -> String {
-    for part in file.split('/') {
+    for part in file.split(['/', '\\']) {
         if part.starts_with("observation.") {
             return part.to_string();
         }
@@ -875,14 +875,41 @@ pub fn check_stream_consistency(analyses: &mut [VideoAnalysis]) {
             }
         }
 
-        let expected_res = res_counts
+        // Modal value wins; ties go to the earliest file (analyses are sorted by path),
+        // so the result never depends on HashMap iteration order.
+        let expected_res = indices
+            .iter()
+            .filter_map(|&i| match (analyses[i].source_width, analyses[i].source_height) {
+                (Some(w), Some(h)) => Some((w, h)),
+                _ => None,
+            })
+            .fold(Vec::<((u32, u32), usize)>::new(), |mut acc, r| {
+                if !acc.iter().any(|(k, _)| *k == r) {
+                    acc.push((r, res_counts[&r]));
+                }
+                acc
+            })
             .into_iter()
-            .max_by_key(|&(_, count)| count)
-            .map(|(res, _)| res);
-        let expected_fps_bucket = fps_counts
+            .fold(None::<((u32, u32), usize)>, |best, cur| match best {
+                Some(b) if b.1 >= cur.1 => Some(b),
+                _ => Some(cur),
+            })
+            .map(|(r, _)| r);
+        let expected_fps_bucket = indices
+            .iter()
+            .filter_map(|&i| analyses[i].source_fps.map(|f| (f * 10.0).round() as u64))
+            .fold(Vec::<(u64, usize)>::new(), |mut acc, b| {
+                if !acc.iter().any(|(k, _)| *k == b) {
+                    acc.push((b, fps_counts[&b]));
+                }
+                acc
+            })
             .into_iter()
-            .max_by_key(|&(_, count)| count)
-            .map(|(bucket, _)| bucket);
+            .fold(None::<(u64, usize)>, |best, cur| match best {
+                Some(b) if b.1 >= cur.1 => Some(b),
+                _ => Some(cur),
+            })
+            .map(|(b, _)| b);
 
         for &idx in indices {
             let a = &mut analyses[idx];
@@ -1179,5 +1206,52 @@ mod tests {
         // Different camera group (`wrist`) has its own modal resolution and should pass.
         assert_eq!(analyses[3].verdict, Verdict::Pass);
         assert_eq!(analyses[4].verdict, Verdict::Pass);
+    }
+
+    fn lerobot_fixture(file: &str, w: u32, h: u32, fps: f64) -> VideoAnalysis {
+        VideoAnalysis {
+            file: file.to_string(),
+            duration_secs: 5.0,
+            usable_seconds: 5.0,
+            source_width: Some(w),
+            source_height: Some(h),
+            source_fps: Some(fps),
+            checks: CheckRanges {
+                blur: vec![],
+                darkness: vec![],
+                overexposure: vec![],
+                shake: vec![],
+                idle: vec![],
+            },
+            duplicate_of: vec![],
+            stream_mismatch: None,
+            verdict: Verdict::Pass,
+            reason: String::from("All checks passed."),
+            frame_signatures: vec![],
+            explain_frames: vec![],
+        }
+    }
+
+    #[test]
+    fn unit_stream_consistency_tie_is_deterministic() {
+        // Two episodes disagree: the earliest file is the reference, the later one is flagged. Every time.
+        for _ in 0..50 {
+            let mut a = vec![
+                lerobot_fixture("a.mp4", 640, 480, 30.0),
+                lerobot_fixture("b.mp4", 320, 240, 15.0),
+            ];
+            check_stream_consistency(&mut a);
+            assert_eq!(a[0].verdict, Verdict::Pass);
+            assert_eq!(a[1].verdict, Verdict::Review);
+        }
+    }
+
+    #[test]
+    fn unit_stream_group_key_handles_windows_paths() {
+        assert_eq!(
+            stream_group_key("videos\\chunk-000\\observation.images.top\\ep0.mp4"),
+            "observation.images.top"
+        );
+        assert_eq!(stream_group_key("clip.mp4"), "default");
     }
 }
