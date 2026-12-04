@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 
-use crate::checks::{detect_duplicates, StreamingAnalyzer, VideoAnalysis};
+use crate::checks::{check_stream_consistency, detect_duplicates, StreamingAnalyzer, VideoAnalysis};
 use crate::config::Config;
 
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "avi", "webm", "m4v", "ogv"];
@@ -90,7 +90,11 @@ pub fn analyze_single_file_with_options(
             Ok(())
         },
     )?;
-    Ok(analyzer.finish(label, meta.fps, meta.duration_secs))
+    let mut analysis = analyzer.finish(label, meta.fps, meta.duration_secs);
+    analysis.source_width = Some(meta.source_width);
+    analysis.source_height = Some(meta.source_height);
+    analysis.source_fps = meta.source_fps;
+    Ok(analysis)
 }
 
 pub fn run_check(input: &Path, out_dir: &Path, cfg: &Config) -> Result<Vec<VideoAnalysis>> {
@@ -114,6 +118,29 @@ pub fn run_check_full(
     experimental_blur: bool,
     experimental_shake: bool,
     skip_duplicates: bool,
+) -> Result<Vec<VideoAnalysis>> {
+    run_check_batch(
+        input,
+        out_dir,
+        cfg,
+        explain,
+        experimental_blur,
+        experimental_shake,
+        skip_duplicates,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_check_batch(
+    input: &Path,
+    out_dir: &Path,
+    cfg: &Config,
+    explain: bool,
+    experimental_blur: bool,
+    experimental_shake: bool,
+    skip_duplicates: bool,
+    lerobot: bool,
 ) -> Result<Vec<VideoAnalysis>> {
     ffmpeg::check_tools()?;
     let files = collect_video_files(input)?;
@@ -155,6 +182,12 @@ pub fn run_check_full(
     } else {
         analyses.sort_by(|a, b| a.file.cmp(&b.file));
     }
+
+    let is_lerobot_dir = input.is_dir() && input.join("meta").join("info.json").exists();
+    if lerobot || is_lerobot_dir {
+        check_stream_consistency(&mut analyses);
+    }
+
     report::write_reports(out_dir, &analyses, explain)?;
     Ok(analyses)
 }

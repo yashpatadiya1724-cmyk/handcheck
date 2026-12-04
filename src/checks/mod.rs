@@ -73,8 +73,16 @@ pub struct VideoAnalysis {
     pub file: String,
     pub duration_secs: f64,
     pub usable_seconds: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_fps: Option<f64>,
     pub checks: CheckRanges,
     pub duplicate_of: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_mismatch: Option<String>,
     pub verdict: Verdict,
     pub reason: String,
     #[serde(skip)]
@@ -809,12 +817,99 @@ impl<'a> StreamingAnalyzer<'a> {
             file: file_label,
             duration_secs,
             usable_seconds,
+            source_width: None,
+            source_height: None,
+            source_fps: None,
             checks,
             duplicate_of: Vec::new(),
+            stream_mismatch: None,
             verdict,
             reason,
             frame_signatures: self.frame_signatures,
             explain_frames: self.explain_frames,
+        }
+    }
+}
+
+/// Infer a LeRobot camera key from a relative path (e.g. `videos/chunk-000/observation.images.top/episode_000000.mp4`),
+/// falling back to `"default"` for flat folders.
+fn stream_group_key(file: &str) -> String {
+    for part in file.split('/') {
+        if part.starts_with("observation.") {
+            return part.to_string();
+        }
+    }
+    String::from("default")
+}
+
+/// Check per-camera / batch resolution and FPS consistency across videos (used for LeRobot datasets).
+/// Any video whose `(width, height)` or `fps` diverges from the modal stream in its group is marked `Review`.
+pub fn check_stream_consistency(analyses: &mut [VideoAnalysis]) {
+    use std::collections::HashMap;
+
+    if analyses.len() < 2 {
+        return;
+    }
+
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, a) in analyses.iter().enumerate() {
+        groups.entry(stream_group_key(&a.file)).or_default().push(idx);
+    }
+
+    for indices in groups.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+
+        let mut res_counts: HashMap<(u32, u32), usize> = HashMap::new();
+        let mut fps_counts: HashMap<u64, usize> = HashMap::new();
+
+        for &idx in indices {
+            let a = &analyses[idx];
+            if let (Some(w), Some(h)) = (a.source_width, a.source_height) {
+                *res_counts.entry((w, h)).or_insert(0) += 1;
+            }
+            if let Some(fps) = a.source_fps {
+                let bucket = (fps * 10.0).round() as u64;
+                *fps_counts.entry(bucket).or_insert(0) += 1;
+            }
+        }
+
+        let expected_res = res_counts
+            .into_iter()
+            .max_by_key(|&(_, count)| count)
+            .map(|(res, _)| res);
+        let expected_fps_bucket = fps_counts
+            .into_iter()
+            .max_by_key(|&(_, count)| count)
+            .map(|(bucket, _)| bucket);
+
+        for &idx in indices {
+            let a = &mut analyses[idx];
+            let mut diffs = Vec::new();
+            if let (Some((ew, eh)), Some(w), Some(h)) = (expected_res, a.source_width, a.source_height)
+            {
+                if (w, h) != (ew, eh) {
+                    diffs.push(format!("resolution {w}x{h} != expected {ew}x{eh}"));
+                }
+            }
+            if let (Some(eb), Some(fps)) = (expected_fps_bucket, a.source_fps) {
+                let expected_fps = eb as f64 / 10.0;
+                if (fps - expected_fps).abs() > 0.5 {
+                    diffs.push(format!("fps {fps:.2} != expected {expected_fps:.1}"));
+                }
+            }
+
+            if !diffs.is_empty() {
+                let msg = diffs.join(", ");
+                a.stream_mismatch = Some(msg.clone());
+                if a.verdict == Verdict::Pass {
+                    a.verdict = Verdict::Review;
+                    a.reason = format!("Stream mismatch ({msg}).");
+                } else {
+                    a.reason = format!("{} Stream mismatch ({msg}).", a.reason);
+                }
+            }
         }
     }
 }
@@ -1041,5 +1136,48 @@ mod tests {
                 end_secs: 1.4
             }]
         );
+    }
+
+    #[test]
+    fn unit_stream_consistency_lerobot_camera_groups() {
+        let make = |file: &str, w: u32, h: u32, fps: f64| VideoAnalysis {
+            file: file.to_string(),
+            duration_secs: 5.0,
+            usable_seconds: 5.0,
+            source_width: Some(w),
+            source_height: Some(h),
+            source_fps: Some(fps),
+            checks: CheckRanges {
+                blur: vec![],
+                darkness: vec![],
+                overexposure: vec![],
+                shake: vec![],
+                idle: vec![],
+            },
+            duplicate_of: vec![],
+            stream_mismatch: None,
+            verdict: Verdict::Pass,
+            reason: String::from("All checks passed."),
+            frame_signatures: vec![],
+            explain_frames: vec![],
+        };
+
+        let mut analyses = vec![
+            make("videos/chunk-000/observation.images.top/ep0.mp4", 640, 480, 30.0),
+            make("videos/chunk-000/observation.images.top/ep1.mp4", 640, 480, 30.0),
+            make("videos/chunk-000/observation.images.top/ep2.mp4", 320, 240, 15.0),
+            make("videos/chunk-000/observation.images.wrist/ep0.mp4", 1280, 720, 30.0),
+            make("videos/chunk-000/observation.images.wrist/ep1.mp4", 1280, 720, 30.0),
+        ];
+
+        check_stream_consistency(&mut analyses);
+
+        assert_eq!(analyses[0].verdict, Verdict::Pass);
+        assert_eq!(analyses[1].verdict, Verdict::Pass);
+        assert_eq!(analyses[2].verdict, Verdict::Review);
+        assert!(analyses[2].stream_mismatch.is_some());
+        // Different camera group (`wrist`) has its own modal resolution and should pass.
+        assert_eq!(analyses[3].verdict, Verdict::Pass);
+        assert_eq!(analyses[4].verdict, Verdict::Pass);
     }
 }

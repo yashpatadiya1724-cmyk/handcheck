@@ -12,6 +12,17 @@ pub struct VideoMeta {
     pub fps: f64,
     pub duration_secs: f64,
     pub frame_count: usize,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub source_fps: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SourceVideoInfo {
+    pub width: u32,
+    pub height: u32,
+    pub duration_secs: Option<f64>,
+    pub fps: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -26,6 +37,7 @@ struct FfprobeStream {
     width: Option<u32>,
     height: Option<u32>,
     duration: Option<String>,
+    r_frame_rate: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,8 +65,30 @@ pub fn check_tools() -> Result<()> {
     Ok(())
 }
 
+fn parse_frame_rate(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if let Some((num_s, den_s)) = trimmed.split_once('/') {
+        let num = num_s.parse::<f64>().ok()?;
+        let den = den_s.parse::<f64>().ok()?;
+        if den > 0.0 && num.is_finite() && den.is_finite() && num > 0.0 {
+            return Some(num / den);
+        }
+        return None;
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
 /// Probe source dimensions and duration using `ffprobe`.
 pub fn probe_video(path: &Path) -> Result<(u32, u32, Option<f64>)> {
+    let info = probe_video_info(path)?;
+    Ok((info.width, info.height, info.duration_secs))
+}
+
+/// Probe source dimensions, duration, and frame rate using `ffprobe`.
+pub fn probe_video_info(path: &Path) -> Result<SourceVideoInfo> {
     let output = Command::new("ffprobe")
         .args([
             "-v",
@@ -62,7 +96,7 @@ pub fn probe_video(path: &Path) -> Result<(u32, u32, Option<f64>)> {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,duration",
+            "stream=width,height,duration,r_frame_rate",
             "-show_entries",
             "format=duration",
             "-of",
@@ -99,7 +133,14 @@ pub fn probe_video(path: &Path) -> Result<(u32, u32, Option<f64>)> {
         .and_then(|d| d.parse::<f64>().ok())
         .filter(|d| d.is_finite() && *d > 0.0);
 
-    Ok((width, height, duration))
+    let fps = stream.r_frame_rate.as_deref().and_then(parse_frame_rate);
+
+    Ok(SourceVideoInfo {
+        width,
+        height,
+        duration_secs: duration,
+        fps,
+    })
 }
 
 /// Stream grayscale frames one by one from `ffmpeg` stdout using a single reusable buffer.
@@ -115,7 +156,9 @@ pub fn stream_grayscale_frames<F>(
 where
     F: FnMut(&[u8], u32, u32) -> Result<()>,
 {
-    let (src_w, src_h, probed_duration) = probe_video(path)?;
+    let info = probe_video_info(path)?;
+    let (src_w, src_h, probed_duration, source_fps) =
+        (info.width, info.height, info.duration_secs, info.fps);
     anyhow::ensure!(src_w > 0 && src_h > 0, "Invalid video dimensions");
 
     let target_width = blur_width.min(src_w).max(base_width);
@@ -196,5 +239,8 @@ where
         fps: target_fps,
         duration_secs,
         frame_count,
+        source_width: src_w,
+        source_height: src_h,
+        source_fps,
     })
 }

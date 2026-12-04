@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: handcheck-linux-x86_64.tar.gz
+            bin: handcheck
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: handcheck-windows-x86_64.zip
+            bin: handcheck.exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: handcheck-macos-arm64.tar.gz
+            bin: handcheck
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/
+          cp README.md config.toml LICENSE THIRD_PARTY.md dist/
+          tar -czf ${{ matrix.archive }} -C dist .
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" dist\
+          Copy-Item README.md, config.toml, LICENSE, THIRD_PARTY.md dist\
+          Compress-Archive -Path dist\* -DestinationPath "${{ matrix.archive }}"
+
+      - name: Upload release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.archive }}
