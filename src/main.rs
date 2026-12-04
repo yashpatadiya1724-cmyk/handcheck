@@ -5,9 +5,9 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
 
-use handcheck::checks::{TimeRange, VideoAnalysis};
+use handcheck::checks::{TimeRange, Verdict, VideoAnalysis};
 use handcheck::config::Config;
-use handcheck::run_check_full;
+use handcheck::{run_check_batch, run_check_full};
 
 #[derive(Parser)]
 #[command(
@@ -41,6 +41,12 @@ enum Commands {
         /// Enable experimental camera-shake check (off by default; 16.7% precision on real-base footage)
         #[arg(long, default_value_t = false)]
         experimental_shake: bool,
+        /// Check per-camera resolution and FPS consistency across episodes (auto-enabled for LeRobot datasets with meta/info.json)
+        #[arg(long, default_value_t = false)]
+        lerobot: bool,
+        /// Exit with code 2 if any video receives a Review or Fail verdict (useful for CI/upload gates)
+        #[arg(long, default_value_t = false)]
+        strict: bool,
     },
     /// Evaluate HandCheck against a labels.json ground-truth file (skips duplicate check)
     Eval {
@@ -161,6 +167,8 @@ fn main() -> ExitCode {
             explain,
             experimental_blur,
             experimental_shake,
+            lerobot,
+            strict,
         } => {
             let cfg = match Config::load(config.as_deref()) {
                 Ok(c) => c,
@@ -170,7 +178,7 @@ fn main() -> ExitCode {
                 }
             };
 
-            match run_check_full(
+            match run_check_batch(
                 &input,
                 &out,
                 &cfg,
@@ -178,6 +186,7 @@ fn main() -> ExitCode {
                 experimental_blur,
                 experimental_shake,
                 false,
+                lerobot,
             ) {
                 Ok(analyses) => {
                     for a in &analyses {
@@ -185,6 +194,9 @@ fn main() -> ExitCode {
                             "[{:?}] {} -> {:.1}s / {:.1}s usable | {}",
                             a.verdict, a.file, a.usable_seconds, a.duration_secs, a.reason
                         );
+                    }
+                    if strict && analyses.iter().any(|a| a.verdict != Verdict::Pass) {
+                        return ExitCode::from(2);
                     }
                     ExitCode::SUCCESS
                 }
