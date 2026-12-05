@@ -1,5 +1,6 @@
 pub mod checks;
 pub mod config;
+pub mod evidence;
 pub mod ffmpeg;
 pub mod report;
 
@@ -77,6 +78,14 @@ pub fn analyze_single_file_with_options(
 ) -> Result<VideoAnalysis> {
     let mut analyzer =
         StreamingAnalyzer::with_options(cfg, explain, experimental_blur, experimental_shake);
+    // Separate low-res colour pass (green/flat frames, truncated tail). Never fatal.
+    match crate::checks::color::corruption_ranges(path) {
+        Ok(ranges) => analyzer.set_corruption(ranges),
+        Err(err) => eprintln!(
+            "warning: colour pass skipped for {}: {err:#}",
+            path.display()
+        ),
+    }
     let blur_w = if experimental_blur || explain {
         cfg.sampling.blur_width
     } else {
@@ -96,6 +105,7 @@ pub fn analyze_single_file_with_options(
     analysis.source_width = Some(meta.source_width);
     analysis.source_height = Some(meta.source_height);
     analysis.source_fps = meta.source_fps;
+    analysis.source_path = Some(path.to_path_buf());
     Ok(analysis)
 }
 
@@ -134,6 +144,28 @@ pub fn run_check_full(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Options for [`run_check_with`]. `Default` matches the plain `check` command.
+#[derive(Debug, Clone, Default)]
+pub struct RunOptions {
+    pub explain: bool,
+    pub experimental_blur: bool,
+    pub experimental_shake: bool,
+    pub skip_duplicates: bool,
+    pub lerobot: bool,
+    /// Save small thumbnails of flagged frames next to the reports. Off by default because it writes
+    /// frames of your footage (possibly with faces) to disk.
+    pub evidence: bool,
+}
+
+pub fn run_check_with(
+    input: &Path,
+    out_dir: &Path,
+    cfg: &Config,
+    opts: &RunOptions,
+) -> Result<Vec<VideoAnalysis>> {
+    run_check_inner(input, out_dir, cfg, opts)
+}
+
 pub fn run_check_batch(
     input: &Path,
     out_dir: &Path,
@@ -144,6 +176,35 @@ pub fn run_check_batch(
     skip_duplicates: bool,
     lerobot: bool,
 ) -> Result<Vec<VideoAnalysis>> {
+    run_check_inner(
+        input,
+        out_dir,
+        cfg,
+        &RunOptions {
+            explain,
+            experimental_blur,
+            experimental_shake,
+            skip_duplicates,
+            lerobot,
+            evidence: false,
+        },
+    )
+}
+
+fn run_check_inner(
+    input: &Path,
+    out_dir: &Path,
+    cfg: &Config,
+    opts: &RunOptions,
+) -> Result<Vec<VideoAnalysis>> {
+    let RunOptions {
+        explain,
+        experimental_blur,
+        experimental_shake,
+        skip_duplicates,
+        lerobot,
+        evidence,
+    } = *opts;
     ffmpeg::check_tools()?;
     let files = collect_video_files(input)?;
 
@@ -190,6 +251,9 @@ pub fn run_check_batch(
         check_stream_consistency(&mut analyses);
     }
 
-    report::write_reports(out_dir, &analyses, explain)?;
+    for a in &mut analyses {
+        a.priority = crate::checks::triage_priority(a);
+    }
+    report::write_reports_with(out_dir, &analyses, explain, evidence)?;
     Ok(analyses)
 }

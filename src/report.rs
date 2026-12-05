@@ -22,10 +22,20 @@ pub fn escape_html(input: &str) -> String {
 }
 
 pub fn write_reports(out_dir: &Path, analyses: &[VideoAnalysis], explain: bool) -> Result<()> {
+    write_reports_with(out_dir, analyses, explain, false)
+}
+
+pub fn write_reports_with(
+    out_dir: &Path,
+    analyses: &[VideoAnalysis],
+    explain: bool,
+    evidence: bool,
+) -> Result<()> {
     fs::create_dir_all(out_dir)
         .with_context(|| format!("Failed to create output directory: {}", out_dir.display()))?;
 
     let mut used_stems: HashMap<String, usize> = HashMap::new();
+    let mut evidence_sections = String::new();
     for analysis in analyses {
         let base_stem = Path::new(&analysis.file)
             .file_stem()
@@ -51,6 +61,10 @@ pub fn write_reports(out_dir: &Path, analyses: &[VideoAnalysis], explain: bool) 
 
         let video_dir = out_dir.join(&dir_name);
         fs::create_dir_all(&video_dir)?;
+        if evidence {
+            let frames = crate::evidence::extract(analysis, &video_dir.join("evidence"));
+            evidence_sections.push_str(&render_evidence(analysis, &dir_name, &frames));
+        }
         let json_path = video_dir.join("report.json");
         let json = serde_json::to_string_pretty(analysis)?;
         fs::write(&json_path, &json)
@@ -76,7 +90,7 @@ pub fn write_reports(out_dir: &Path, analyses: &[VideoAnalysis], explain: bool) 
     }
 
     let html_path = out_dir.join("report.html");
-    let html = render_html(analyses);
+    let html = render_html(analyses, &evidence_sections);
     fs::write(&html_path, html)
         .with_context(|| format!("Failed to write {}", html_path.display()))?;
 
@@ -101,6 +115,32 @@ fn render_explain_csv(a: &VideoAnalysis) -> String {
     out
 }
 
+fn render_evidence(
+    a: &VideoAnalysis,
+    dir_name: &str,
+    frames: &[crate::evidence::EvidenceFrame],
+) -> String {
+    if frames.is_empty() {
+        return String::new();
+    }
+    let mut figs = String::new();
+    for f in frames {
+        figs.push_str(&format!(
+            "<figure><img loading=\"lazy\" src=\"{}/evidence/{}\" alt=\"{}\"><figcaption>{} @ {:.1}s</figcaption></figure>",
+            escape_html(dir_name),
+            escape_html(&f.file),
+            escape_html(f.check),
+            escape_html(f.check),
+            f.time_secs
+        ));
+    }
+    format!(
+        "<details class=\"ev\"><summary>{}: {}</summary><div class=\"thumbs\">{figs}</div></details>\n",
+        escape_html(&a.file),
+        escape_html(&a.reason)
+    )
+}
+
 fn render_timeline(a: &VideoAnalysis) -> String {
     let dur = a.duration_secs.max(0.001);
     let mut bars = String::new();
@@ -111,6 +151,7 @@ fn render_timeline(a: &VideoAnalysis) -> String {
         (&a.checks.overexposure, "#f1c40f", "Overexposed"),
         (&a.checks.shake, "#e74c3c", "Shake"),
         (&a.checks.idle, "#95a5a6", "Idle"),
+        (&a.checks.corruption, "#8e44ad", "Corrupt"),
     ];
 
     for &(ranges, color, label) in layers {
@@ -127,9 +168,16 @@ fn render_timeline(a: &VideoAnalysis) -> String {
     format!("<div class=\"timeline\">{bars}</div>")
 }
 
-fn render_html(analyses: &[VideoAnalysis]) -> String {
+fn render_html(analyses: &[VideoAnalysis], evidence_sections: &str) -> String {
     let mut rows = String::new();
-    for a in analyses {
+    // Review queue order: highest triage priority first, then by file name.
+    let mut ordered: Vec<&VideoAnalysis> = analyses.iter().collect();
+    ordered.sort_by(|x, y| {
+        y.priority
+            .cmp(&x.priority)
+            .then_with(|| x.file.cmp(&y.file))
+    });
+    for a in ordered {
         let verdict_str = match a.verdict {
             Verdict::Pass => "PASS",
             Verdict::Review => "REVIEW",
@@ -158,7 +206,7 @@ fn render_html(analyses: &[VideoAnalysis]) -> String {
   <td data-val=\"{:.2}\">{:.2}s</td>
   <td>{}</td>
   <td data-val=\"{:.2}\">{:.2}s ({:.0}%)</td>
-  <td><span class=\"badge {verdict_class}\">{verdict_str}</span></td>
+  <td><span class=\"badge {verdict_class}\">{verdict_str}</span> <span class=\"prio\" title=\"Review priority (0-100)\">{}</span></td>
   <td>{}</td>
   <td>{}</td>
   <td>{}</td>
@@ -170,12 +218,18 @@ fn render_html(analyses: &[VideoAnalysis]) -> String {
             a.usable_seconds,
             a.usable_seconds,
             usable_pct,
+            a.priority,
             dup_text,
             render_timeline(a),
             escape_html(&a.reason),
         ));
     }
 
+    let evidence_html = if evidence_sections.is_empty() {
+        String::new()
+    } else {
+        format!("<h2>Evidence frames</h2>\n<p>Thumbnails of flagged time ranges, so you can see why a clip was flagged. Rows above are ordered by review priority.</p>\n{evidence_sections}")
+    };
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -197,6 +251,13 @@ fn render_html(analyses: &[VideoAnalysis]) -> String {
   .fail {{ background: #c0392b; }}
   .timeline {{ position: relative; width: 200px; height: 14px; background: #dff0d8; border-radius: 3px; overflow: hidden; }}
   .seg {{ position: absolute; top: 0; bottom: 0; opacity: 0.9; }}
+  .prio {{ color: #777; font-size: 12px; margin-left: 4px; }}
+  details.ev {{ margin: 10px 0; }}
+  details.ev summary {{ cursor: pointer; font-weight: 600; }}
+  .thumbs {{ display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }}
+  .thumbs figure {{ margin: 0; }}
+  .thumbs img {{ display: block; width: 240px; border: 1px solid #ccc; border-radius: 3px; }}
+  .thumbs figcaption {{ font-size: 12px; color: #555; }}
 </style>
 </head>
 <body>
@@ -208,6 +269,7 @@ fn render_html(analyses: &[VideoAnalysis]) -> String {
   <span><span class="dot" style="background:#f1c40f"></span>Overexposed</span>
   <span><span class="dot" style="background:#e74c3c"></span>Shake</span>
   <span><span class="dot" style="background:#95a5a6"></span>Idle</span>
+  <span><span class="dot" style="background:#8e44ad"></span>Corrupt</span>
 </div>
 <table id="reportTable">
 <thead>
@@ -225,7 +287,7 @@ fn render_html(analyses: &[VideoAnalysis]) -> String {
 <tbody>
 {rows}</tbody>
 </table>
-<script>
+{evidence_html}<script>
 let sortDir = {{}};
 function sortTable(col, numeric) {{
   const table = document.getElementById("reportTable");

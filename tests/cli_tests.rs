@@ -190,3 +190,137 @@ fn cli_rotated_video_reports_display_dimensions() {
         "height must be the displayed (rotated) height"
     );
 }
+
+fn gen_green_tail(path: &Path) {
+    let p = path.to_str().unwrap();
+    assert!(
+        ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=15:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x008700:size=320x240:rate=15:duration=3",
+            "-filter_complex",
+            "[0][1]concat=n=2:v=1:a=0",
+            "-pix_fmt",
+            "yuv420p",
+            p
+        ]),
+        "failed to generate {p}"
+    );
+}
+
+fn load_report(out: &Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(out.join("report.json")).expect("report.json")).unwrap()
+}
+
+#[test]
+fn cli_flags_green_tail_as_corruption_with_evidence_only_on_request() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = work_dir("green");
+    let clip = dir.join("green_tail.mp4");
+    gen_green_tail(&clip);
+
+    // Default run: corruption is detected, but no frames are written to disk.
+    let out = dir.join("out_default");
+    let res = run(&[
+        "check",
+        clip.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(res.status.code(), Some(0));
+    let json = load_report(&out);
+    let ranges = json["checks"]["corruption"]
+        .as_array()
+        .expect("corruption array");
+    assert_eq!(ranges.len(), 1, "one corrupted range expected: {json}");
+    let start = ranges[0]["start_secs"].as_f64().unwrap();
+    assert!(
+        (3.5..=4.5).contains(&start),
+        "corruption should start near 4s, got {start}"
+    );
+    assert_ne!(json["verdict"], "PASS");
+    assert!(
+        json["priority"].as_u64().unwrap() > 0,
+        "flagged clip needs a priority"
+    );
+    assert!(
+        !out.join("green_tail").join("evidence").exists(),
+        "no evidence frames without --evidence"
+    );
+
+    // With --evidence: thumbnails exist and the HTML links them.
+    let out2 = dir.join("out_evidence");
+    run(&[
+        "check",
+        clip.to_str().unwrap(),
+        "--out",
+        out2.to_str().unwrap(),
+        "--evidence",
+    ]);
+    let ev = out2.join("green_tail").join("evidence");
+    let jpgs = fs::read_dir(&ev).expect("evidence dir").count();
+    assert!(jpgs >= 1, "expected at least one evidence thumbnail");
+    let html = fs::read_to_string(out2.join("report.html")).unwrap();
+    assert!(html.contains("evidence/") && html.contains(".jpg"));
+}
+
+#[test]
+fn cli_flags_truncated_file_tail() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = work_dir("truncated");
+    let full = dir.join("full.mp4");
+    let src = "testsrc2=size=320x240:rate=15:duration=10";
+    assert!(ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        src,
+        "-pix_fmt",
+        "yuv420p",
+        full.to_str().unwrap()
+    ]));
+    let bytes = fs::read(&full).unwrap();
+    let cut = dir.join("cut.mp4");
+    fs::write(&cut, &bytes[..bytes.len() * 55 / 100]).unwrap();
+
+    let out = dir.join("out");
+    run(&[
+        "check",
+        cut.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    let json = load_report(&out);
+    let ranges = json["checks"]["corruption"].as_array().unwrap();
+    assert!(!ranges.is_empty(), "truncated tail must be flagged: {json}");
+    assert!(ranges[0]["end_secs"].as_f64().unwrap() > 9.0);
+}
+
+#[test]
+fn cli_clean_clip_has_no_corruption_and_zero_priority() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = work_dir("cleanprio");
+    let clip = dir.join("clean.mp4");
+    gen_moving(&clip, "320x240");
+    let out = dir.join("out");
+    run(&[
+        "check",
+        clip.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    let json = load_report(&out);
+    assert!(json["checks"]["corruption"].as_array().unwrap().is_empty());
+    assert_eq!(json["priority"], 0);
+}

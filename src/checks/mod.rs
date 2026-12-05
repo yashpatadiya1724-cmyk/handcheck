@@ -1,3 +1,4 @@
+pub mod color;
 pub mod v2_stubs;
 
 use std::collections::VecDeque;
@@ -27,6 +28,9 @@ pub struct CheckRanges {
     pub overexposure: Vec<TimeRange>,
     pub shake: Vec<TimeRange>,
     pub idle: Vec<TimeRange>,
+    /// Corrupted frames (green/flat colour) or an undecodable tail, from the colour pass.
+    #[serde(default)]
+    pub corruption: Vec<TimeRange>,
 }
 
 #[derive(Debug, Clone)]
@@ -86,10 +90,16 @@ pub struct VideoAnalysis {
     pub stream_mismatch: Option<String>,
     pub verdict: Verdict,
     pub reason: String,
+    /// Review priority 0-100 (higher = look at it first). A triage ranking, not a pass/fail score.
+    #[serde(default)]
+    pub priority: u32,
     #[serde(skip)]
     pub frame_signatures: Vec<(u64, f64)>,
     #[serde(skip)]
     pub explain_frames: Vec<ExplainFrame>,
+    /// Source file on disk (not serialized); used to extract evidence frames.
+    #[serde(skip)]
+    pub source_path: Option<std::path::PathBuf>,
 }
 
 /// Downsample a grayscale frame to `dst_w` width (preserving aspect ratio, even height) via box averaging.
@@ -531,7 +541,7 @@ pub fn merge_flagged_ranges(
 
 /// Streaming range merger that holds only completed ranges (no per-frame flag Vec).
 #[derive(Debug, Clone)]
-struct RangeAccumulator {
+pub(crate) struct RangeAccumulator {
     min_duration_secs: f64,
     open_start: Option<usize>,
     last_idx: usize,
@@ -539,7 +549,7 @@ struct RangeAccumulator {
 }
 
 impl RangeAccumulator {
-    fn new(min_duration_secs: f64) -> Self {
+    pub(crate) fn new(min_duration_secs: f64) -> Self {
         Self {
             min_duration_secs,
             open_start: None,
@@ -548,7 +558,7 @@ impl RangeAccumulator {
         }
     }
 
-    fn push(&mut self, idx: usize, flag: bool) {
+    pub(crate) fn push(&mut self, idx: usize, flag: bool) {
         self.last_idx = idx;
         match (self.open_start, flag) {
             (None, true) => self.open_start = Some(idx),
@@ -560,7 +570,7 @@ impl RangeAccumulator {
         }
     }
 
-    fn finish(mut self, fps: f64, duration_secs: f64) -> Vec<TimeRange> {
+    pub(crate) fn finish(mut self, fps: f64, duration_secs: f64) -> Vec<TimeRange> {
         if let Some(s) = self.open_start.take() {
             self.raw_ranges.push((s, self.last_idx));
         }
@@ -608,6 +618,7 @@ fn merge_all_bad_ranges(checks: &CheckRanges) -> Vec<TimeRange> {
     all.extend(checks.overexposure.iter().cloned());
     all.extend(checks.shake.iter().cloned());
     all.extend(checks.idle.iter().cloned());
+    all.extend(checks.corruption.iter().cloned());
 
     if all.is_empty() {
         return all;
@@ -649,9 +660,15 @@ pub struct StreamingAnalyzer<'a> {
     experimental_blur: bool,
     experimental_shake: bool,
     explain_frames: Vec<ExplainFrame>,
+    extra_corruption: Vec<TimeRange>,
 }
 
 impl<'a> StreamingAnalyzer<'a> {
+    /// Attach corruption ranges found by the separate colour pass.
+    pub fn set_corruption(&mut self, ranges: Vec<TimeRange>) {
+        self.extra_corruption = ranges;
+    }
+
     pub fn new(cfg: &'a Config) -> Self {
         Self::with_options(cfg, false, false, false)
     }
@@ -685,6 +702,7 @@ impl<'a> StreamingAnalyzer<'a> {
             experimental_blur,
             experimental_shake,
             explain_frames: Vec::new(),
+            extra_corruption: Vec::new(),
         }
     }
 
@@ -807,6 +825,7 @@ impl<'a> StreamingAnalyzer<'a> {
             overexposure: self.over_acc.finish(fps, duration_secs),
             shake: self.shake_acc.finish(fps, duration_secs),
             idle: self.idle_acc.finish(fps, duration_secs),
+            corruption: self.extra_corruption,
         };
 
         let bad_merged = merge_all_bad_ranges(&checks);
@@ -828,8 +847,10 @@ impl<'a> StreamingAnalyzer<'a> {
             stream_mismatch: None,
             verdict,
             reason,
+            priority: 0,
             frame_signatures: self.frame_signatures,
             explain_frames: self.explain_frames,
+            source_path: None,
         }
     }
 }
@@ -1034,6 +1055,41 @@ fn are_near_duplicates(
     true
 }
 
+/// Triage priority 0-100 for ordering a review queue: worse verdict first, then more unusable footage,
+/// then more distinct kinds of problems. Meant for ranking, not for deciding pass/fail.
+pub fn triage_priority(a: &VideoAnalysis) -> u32 {
+    let base = match a.verdict {
+        Verdict::Fail => 60.0,
+        Verdict::Review => 30.0,
+        Verdict::Pass => 0.0,
+    };
+    if a.verdict == Verdict::Pass {
+        return 0;
+    }
+    let unusable = if a.duration_secs > 0.0 {
+        (1.0 - a.usable_seconds / a.duration_secs).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let c = &a.checks;
+    let kinds = [
+        !c.blur.is_empty(),
+        !c.darkness.is_empty(),
+        !c.overexposure.is_empty(),
+        !c.shake.is_empty(),
+        !c.idle.is_empty(),
+        !c.corruption.is_empty(),
+        !a.duplicate_of.is_empty(),
+        a.stream_mismatch.is_some(),
+    ]
+    .iter()
+    .filter(|&&k| k)
+    .count() as f64;
+    (base + 30.0 * unusable + (2.0 * kinds).min(10.0))
+        .round()
+        .min(100.0) as u32
+}
+
 fn compute_verdict(
     duration_secs: f64,
     usable_seconds: f64,
@@ -1066,6 +1122,12 @@ fn compute_verdict(
     if !checks.idle.is_empty() {
         issues.push(format!("idle/frozen ({} range(s))", checks.idle.len()));
     }
+    if !checks.corruption.is_empty() {
+        issues.push(format!(
+            "corrupted/undecodable frames ({} range(s))",
+            checks.corruption.len()
+        ));
+    }
     if !duplicate_of.is_empty() {
         issues.push(format!("near-duplicate of {}", duplicate_of.join(", ")));
     }
@@ -1075,6 +1137,7 @@ fn compute_verdict(
         && checks.overexposure.is_empty()
         && checks.shake.is_empty()
         && checks.idle.is_empty()
+        && checks.corruption.is_empty()
         && duplicate_of.is_empty();
 
     let verdict = if blur_only {
@@ -1189,13 +1252,16 @@ mod tests {
                 overexposure: vec![],
                 shake: vec![],
                 idle: vec![],
+                corruption: vec![],
             },
             duplicate_of: vec![],
             stream_mismatch: None,
             verdict: Verdict::Pass,
             reason: String::from("All checks passed."),
+            priority: 0,
             frame_signatures: vec![],
             explain_frames: vec![],
+            source_path: None,
         };
 
         let mut analyses = vec![
@@ -1256,13 +1322,16 @@ mod tests {
                 overexposure: vec![],
                 shake: vec![],
                 idle: vec![],
+                corruption: vec![],
             },
             duplicate_of: vec![],
             stream_mismatch: None,
             verdict: Verdict::Pass,
             reason: String::from("All checks passed."),
+            priority: 0,
             frame_signatures: vec![],
             explain_frames: vec![],
+            source_path: None,
         }
     }
 
@@ -1287,5 +1356,27 @@ mod tests {
             "observation.images.top"
         );
         assert_eq!(stream_group_key("clip.mp4"), "default");
+    }
+
+    #[test]
+    fn unit_triage_priority_orders_worse_clips_first() {
+        let mut pass = lerobot_fixture("a.mp4", 640, 480, 30.0);
+        let mut review = lerobot_fixture("b.mp4", 640, 480, 30.0);
+        review.verdict = Verdict::Review;
+        review.usable_seconds = 4.0;
+        let mut fail = lerobot_fixture("c.mp4", 640, 480, 30.0);
+        fail.verdict = Verdict::Fail;
+        fail.usable_seconds = 0.0;
+        fail.checks.darkness = vec![TimeRange {
+            start_secs: 0.0,
+            end_secs: 5.0,
+        }];
+        pass.priority = triage_priority(&pass);
+        review.priority = triage_priority(&review);
+        fail.priority = triage_priority(&fail);
+        assert_eq!(pass.priority, 0);
+        assert!(review.priority > pass.priority);
+        assert!(fail.priority > review.priority);
+        assert!(fail.priority <= 100);
     }
 }

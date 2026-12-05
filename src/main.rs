@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use handcheck::checks::{TimeRange, Verdict, VideoAnalysis};
 use handcheck::config::Config;
-use handcheck::{run_check_batch, run_check_full};
+use handcheck::{run_check_full, run_check_with, RunOptions};
 
 #[derive(Parser)]
 #[command(
@@ -47,6 +47,10 @@ enum Commands {
         /// Exit with code 2 if any video receives a Review or Fail verdict (useful for CI/upload gates)
         #[arg(long, default_value_t = false)]
         strict: bool,
+
+        /// Save thumbnails of flagged frames into the report folder (writes frames of your footage to disk).
+        #[arg(long, default_value_t = false)]
+        evidence: bool,
     },
     /// Evaluate HandCheck against a labels.json ground-truth file (skips duplicate check)
     Eval {
@@ -169,6 +173,7 @@ fn main() -> ExitCode {
             experimental_shake,
             lerobot,
             strict,
+            evidence,
         } => {
             let cfg = match Config::load(config.as_deref()) {
                 Ok(c) => c,
@@ -178,15 +183,18 @@ fn main() -> ExitCode {
                 }
             };
 
-            match run_check_batch(
+            match run_check_with(
                 &input,
                 &out,
                 &cfg,
-                explain,
-                experimental_blur,
-                experimental_shake,
-                false,
-                lerobot,
+                &RunOptions {
+                    explain,
+                    experimental_blur,
+                    experimental_shake,
+                    skip_duplicates: false,
+                    lerobot,
+                    evidence,
+                },
             ) {
                 Ok(analyses) => {
                     for a in &analyses {
