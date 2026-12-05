@@ -38,6 +38,36 @@ struct FfprobeStream {
     height: Option<u32>,
     duration: Option<String>,
     r_frame_rate: Option<String>,
+    #[serde(default)]
+    tags: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    side_data_list: Vec<FfprobeSideData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeSideData {
+    rotation: Option<f64>,
+}
+
+/// Rotation (degrees) that ffmpeg applies automatically when decoding: the display-matrix
+/// side data, or the legacy `rotate` tag.
+fn stream_rotation(stream: &FfprobeStream) -> f64 {
+    stream
+        .side_data_list
+        .iter()
+        .find_map(|d| d.rotation)
+        .or_else(|| stream.tags.get("rotate").and_then(|r| r.trim().parse::<f64>().ok()))
+        .unwrap_or(0.0)
+}
+
+/// Dimensions as ffmpeg will actually decode them (swapped for 90/270 degree rotation).
+fn display_dimensions(width: u32, height: u32, rotation_deg: f64) -> (u32, u32) {
+    let quarter_turns = (rotation_deg / 90.0).round() as i64;
+    if quarter_turns.rem_euclid(2) == 1 {
+        (height, width)
+    } else {
+        (width, height)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -96,7 +126,7 @@ pub fn probe_video_info(path: &Path) -> Result<SourceVideoInfo> {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,duration,r_frame_rate",
+            "stream=width,height,duration,r_frame_rate:stream_tags=rotate:stream_side_data=rotation",
             "-show_entries",
             "format=duration",
             "-of",
@@ -125,6 +155,8 @@ pub fn probe_video_info(path: &Path) -> Result<SourceVideoInfo> {
     let height = stream
         .height
         .ok_or_else(|| anyhow!("Missing video height in {}", path.display()))?;
+
+    let (width, height) = display_dimensions(width, height, stream_rotation(stream));
 
     let duration = parsed
         .format
@@ -243,4 +275,18 @@ where
         source_height: src_h,
         source_fps,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::display_dimensions;
+
+    #[test]
+    fn rotation_swaps_dimensions_for_quarter_turns() {
+        assert_eq!(display_dimensions(768, 576, -90.0), (576, 768));
+        assert_eq!(display_dimensions(768, 576, 90.0), (576, 768));
+        assert_eq!(display_dimensions(768, 576, 270.0), (576, 768));
+        assert_eq!(display_dimensions(768, 576, 180.0), (768, 576));
+        assert_eq!(display_dimensions(768, 576, 0.0), (768, 576));
+    }
 }
