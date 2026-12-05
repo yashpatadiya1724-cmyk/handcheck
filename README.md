@@ -56,12 +56,12 @@ cargo build --release
 ### Other Options
 - `--strict`: Exit with code `2` if any video receives a `REVIEW` or `FAIL` verdict (useful for CI and dataset upload gates).
 - `--lerobot`: Enforce per-camera resolution and FPS consistency across a batch of episodes.
-- `--explain`: Write per-frame `explain.csv` (`time,mean_brightness,normalized_laplacian_var,mad,flags`), off by default.
+- `--explain`: Write per-frame `explain.csv` (`time,mean_brightness,normalized_laplacian_var,overall_mad,camera_mad,flags`), off by default. `overall_mad` is the whole-frame motion used by the idle check (always filled); `camera_mad` is the median-tile motion used by the experimental shake check (0.00 unless `--experimental-shake` is on).
 - `handcheck eval <folder> --labels labels.json --config config.toml`: Evaluate against ground-truth labels (skips duplicate check; prints per-check precision, recall, time-flagged %, and clip lists).
 
 ### Outputs
 - `report/<video>/report.json` per video (`report/report.json` as well for single-video runs)
-- `report/report.html` for the batch (sortable table + per-video issue timeline)
+- `report/report.html` for the batch (sortable table with source resolution/fps + per-video issue timeline)
 
 By default, exit code is `0` even if videos receive `REVIEW` or `FAIL` verdicts (pass `--strict` to exit with `2` instead); exit code `1` is reserved for runtime errors (missing `ffmpeg`/`ffprobe`, unreadable files, invalid config).
 
@@ -83,6 +83,10 @@ Tested on synthetic degradations of 4 real free-license clips, plus 9 free-licen
 - **Duplicate:** Tested only on simple copies in synthetic fixtures; not evaluated in the latest `eval` run.
 - **Experimental blur (`--experimental-blur`, off by default):** **12.5% recall, 50.0% precision** (`TP=1, FP=1, FN=7`) on the 32-clip truth set.
 - **Experimental shake (`--experimental-shake`, off by default):** **16.7% precision, 100.0% recall** (`TP=2, FP=10, FN=0`) on an earlier 16-clip typing truth-set run.
+
+## Notes
+- Rotated phone video (portrait clips with rotation metadata) is handled: dimensions are read as displayed, so sharpness and border checks see the correct aspect ratio.
+- Smoke-tested on two handheld phone clips of industrial robots: default checks passed, `--experimental-shake` flagged both. This is not a labeled evaluation.
 
 ## Known Limits
 

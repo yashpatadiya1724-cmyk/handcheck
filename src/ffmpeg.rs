@@ -56,7 +56,12 @@ fn stream_rotation(stream: &FfprobeStream) -> f64 {
         .side_data_list
         .iter()
         .find_map(|d| d.rotation)
-        .or_else(|| stream.tags.get("rotate").and_then(|r| r.trim().parse::<f64>().ok()))
+        .or_else(|| {
+            stream
+                .tags
+                .get("rotate")
+                .and_then(|r| r.trim().parse::<f64>().ok())
+        })
         .unwrap_or(0.0)
 }
 

@@ -34,7 +34,8 @@ pub struct ExplainFrame {
     pub time_secs: f64,
     pub mean_brightness: f64,
     pub normalized_laplacian_var: f64,
-    pub mad: f64,
+    pub overall_mad: f64,
+    pub camera_mad: f64,
     pub blur: bool,
     pub darkness: bool,
     pub overexposure: bool,
@@ -728,9 +729,10 @@ impl<'a> StreamingAnalyzer<'a> {
             .push((dhash(&small_frame, sw, sh), raw_lap_var));
 
         let mut cam_mad = 0.0;
+        let mut overall_mad = 0.0;
         let mut is_idle = false;
         if idx > 0 {
-            let overall_mad = mean_abs_diff(&self.prev_norm, &self.curr_norm);
+            overall_mad = mean_abs_diff(&self.prev_norm, &self.curr_norm);
             is_idle = overall_mad < self.cfg.idle.max_mad;
             self.idle_acc.push(idx, is_idle);
 
@@ -745,7 +747,8 @@ impl<'a> StreamingAnalyzer<'a> {
                 time_secs: round2(idx as f64 / self.cfg.sampling.fps),
                 mean_brightness: mean_b,
                 normalized_laplacian_var: tile_lap_var,
-                mad: cam_mad,
+                overall_mad,
+                camera_mad: cam_mad,
                 blur: is_blur,
                 darkness: is_dark,
                 overexposure: is_over,
@@ -853,7 +856,10 @@ pub fn check_stream_consistency(analyses: &mut [VideoAnalysis]) {
 
     let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, a) in analyses.iter().enumerate() {
-        groups.entry(stream_group_key(&a.file)).or_default().push(idx);
+        groups
+            .entry(stream_group_key(&a.file))
+            .or_default()
+            .push(idx);
     }
 
     for indices in groups.values() {
@@ -879,10 +885,12 @@ pub fn check_stream_consistency(analyses: &mut [VideoAnalysis]) {
         // so the result never depends on HashMap iteration order.
         let expected_res = indices
             .iter()
-            .filter_map(|&i| match (analyses[i].source_width, analyses[i].source_height) {
-                (Some(w), Some(h)) => Some((w, h)),
-                _ => None,
-            })
+            .filter_map(
+                |&i| match (analyses[i].source_width, analyses[i].source_height) {
+                    (Some(w), Some(h)) => Some((w, h)),
+                    _ => None,
+                },
+            )
             .fold(Vec::<((u32, u32), usize)>::new(), |mut acc, r| {
                 if !acc.iter().any(|(k, _)| *k == r) {
                     acc.push((r, res_counts[&r]));
@@ -914,7 +922,8 @@ pub fn check_stream_consistency(analyses: &mut [VideoAnalysis]) {
         for &idx in indices {
             let a = &mut analyses[idx];
             let mut diffs = Vec::new();
-            if let (Some((ew, eh)), Some(w), Some(h)) = (expected_res, a.source_width, a.source_height)
+            if let (Some((ew, eh)), Some(w), Some(h)) =
+                (expected_res, a.source_width, a.source_height)
             {
                 if (w, h) != (ew, eh) {
                     diffs.push(format!("resolution {w}x{h} != expected {ew}x{eh}"));
@@ -1190,11 +1199,36 @@ mod tests {
         };
 
         let mut analyses = vec![
-            make("videos/chunk-000/observation.images.top/ep0.mp4", 640, 480, 30.0),
-            make("videos/chunk-000/observation.images.top/ep1.mp4", 640, 480, 30.0),
-            make("videos/chunk-000/observation.images.top/ep2.mp4", 320, 240, 15.0),
-            make("videos/chunk-000/observation.images.wrist/ep0.mp4", 1280, 720, 30.0),
-            make("videos/chunk-000/observation.images.wrist/ep1.mp4", 1280, 720, 30.0),
+            make(
+                "videos/chunk-000/observation.images.top/ep0.mp4",
+                640,
+                480,
+                30.0,
+            ),
+            make(
+                "videos/chunk-000/observation.images.top/ep1.mp4",
+                640,
+                480,
+                30.0,
+            ),
+            make(
+                "videos/chunk-000/observation.images.top/ep2.mp4",
+                320,
+                240,
+                15.0,
+            ),
+            make(
+                "videos/chunk-000/observation.images.wrist/ep0.mp4",
+                1280,
+                720,
+                30.0,
+            ),
+            make(
+                "videos/chunk-000/observation.images.wrist/ep1.mp4",
+                1280,
+                720,
+                30.0,
+            ),
         ];
 
         check_stream_consistency(&mut analyses);

@@ -84,14 +84,17 @@ pub fn write_reports(out_dir: &Path, analyses: &[VideoAnalysis], explain: bool) 
 }
 
 fn render_explain_csv(a: &VideoAnalysis) -> String {
-    let mut out = String::from("time,mean_brightness,normalized_laplacian_var,mad,flags\n");
+    let mut out = String::from(
+        "time,mean_brightness,normalized_laplacian_var,overall_mad,camera_mad,flags\n",
+    );
     for row in &a.explain_frames {
         out.push_str(&format!(
-            "{:.2},{:.2},{:.2},{:.2},{}\n",
+            "{:.2},{:.2},{:.2},{:.2},{:.2},{}\n",
             row.time_secs,
             row.mean_brightness,
             row.normalized_laplacian_var,
-            row.mad,
+            row.overall_mad,
+            row.camera_mad,
             row.flags_string()
         ));
     }
@@ -138,6 +141,11 @@ fn render_html(analyses: &[VideoAnalysis]) -> String {
         } else {
             0.0
         };
+        let source_text = match (a.source_width, a.source_height, a.source_fps) {
+            (Some(w), Some(h), Some(f)) => format!("{w}x{h} @ {f:.1} fps"),
+            (Some(w), Some(h), None) => format!("{w}x{h}"),
+            _ => String::from("-"),
+        };
         let dup_text = if a.duplicate_of.is_empty() {
             String::from("-")
         } else {
@@ -148,6 +156,7 @@ fn render_html(analyses: &[VideoAnalysis]) -> String {
             "<tr>
   <td>{}</td>
   <td data-val=\"{:.2}\">{:.2}s</td>
+  <td>{}</td>
   <td data-val=\"{:.2}\">{:.2}s ({:.0}%)</td>
   <td><span class=\"badge {verdict_class}\">{verdict_str}</span></td>
   <td>{}</td>
@@ -157,6 +166,7 @@ fn render_html(analyses: &[VideoAnalysis]) -> String {
             escape_html(&a.file),
             a.duration_secs,
             a.duration_secs,
+            escape_html(&source_text),
             a.usable_seconds,
             a.usable_seconds,
             usable_pct,
@@ -204,11 +214,12 @@ fn render_html(analyses: &[VideoAnalysis]) -> String {
 <tr>
   <th onclick="sortTable(0)">File</th>
   <th onclick="sortTable(1, true)">Duration</th>
-  <th onclick="sortTable(2, true)">Usable</th>
-  <th onclick="sortTable(3)">Verdict</th>
-  <th onclick="sortTable(4)">Duplicates</th>
+  <th onclick="sortTable(2)">Source</th>
+  <th onclick="sortTable(3, true)">Usable</th>
+  <th onclick="sortTable(4)">Verdict</th>
+  <th onclick="sortTable(5)">Duplicates</th>
   <th>Timeline</th>
-  <th onclick="sortTable(6)">Reason</th>
+  <th onclick="sortTable(7)">Reason</th>
 </tr>
 </thead>
 <tbody>

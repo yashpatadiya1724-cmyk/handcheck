@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 
-use crate::checks::{check_stream_consistency, detect_duplicates, StreamingAnalyzer, VideoAnalysis};
+use crate::checks::{
+    check_stream_consistency, detect_duplicates, StreamingAnalyzer, VideoAnalysis,
+};
 use crate::config::Config;
 
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "avi", "webm", "m4v", "ogv"];
