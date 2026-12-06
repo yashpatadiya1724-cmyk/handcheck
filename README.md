@@ -51,6 +51,8 @@ cargo build --release
 
 6. **Corrupted frames / truncated files:** A separate low-resolution colour pass (2 fps, 64 px wide) flags uniform green frames (a typical decoder or sensor failure, often at the end of a clip), other flat single-colour frames, and clips whose video stream stops decoding well before the container duration. It does **not** detect block pixelation, partial colour corruption or a smudged lens.
 
+7. **Frame timing (informational):** Reads container packet timestamps (no decoding) and reports the real average fps. If more than 2% of frame intervals differ from the median by over 1.5x or under 0.5x, the HTML Source column and `report.json` (`timing.variable_cadence`) say so, because the nominal fps (`r_frame_rate`) does not prove frames are evenly spaced. It does not change the verdict: variable cadence is common in phone footage and is not always a defect. Thanks to chcbz on Discussion #1 for the test case.
+
 ### Experimental Checks (OFF by default)
 - `--experimental-blur`: Resolution-independent re-blur sharpness check (off by default; **12.5% recall / 50.0% precision** on the 32-clip truth set at `min_laplacian_var = 17.0`).
 - `--experimental-shake`: Rolling 1-second median-tile MAD shake check (off by default; **16.7% precision / 100.0% recall** on an earlier 16-clip typing truth-set run).

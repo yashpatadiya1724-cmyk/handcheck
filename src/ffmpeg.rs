@@ -282,6 +282,35 @@ where
     })
 }
 
+/// Presentation timestamps (seconds, sorted) of every video packet in the first video stream.
+/// Reads container timing only; nothing is decoded.
+pub fn probe_packet_pts(path: &Path) -> Result<Vec<f64>> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .context("failed to run ffprobe for packet timestamps")?;
+    if !output.status.success() {
+        bail!("ffprobe could not read packet timestamps");
+    }
+    let mut pts: Vec<f64> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|l| l.trim().trim_end_matches(',').parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .collect();
+    pts.sort_by(|a, b| a.total_cmp(b));
+    Ok(pts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::display_dimensions;

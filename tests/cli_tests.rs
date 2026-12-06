@@ -327,3 +327,54 @@ fn cli_clean_clip_has_no_corruption_and_zero_priority() {
     assert!(json["checks"]["corruption"].as_array().unwrap().is_empty());
     assert_eq!(json["priority"], 0);
 }
+
+#[test]
+fn cli_reports_variable_cadence_when_frames_are_dropped() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = work_dir("cadence");
+    let even = dir.join("even.mp4");
+    let drop = dir.join("dropped.mp4");
+    let src = "testsrc2=size=160x90:rate=30:duration=3";
+    assert!(ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        src,
+        "-pix_fmt",
+        "yuv420p",
+        even.to_str().unwrap()
+    ]));
+    assert!(ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        src,
+        "-vf",
+        "select=not(eq(mod(n\\,5)\\,2))",
+        "-fps_mode",
+        "vfr",
+        "-bf",
+        "0",
+        "-pix_fmt",
+        "yuv420p",
+        drop.to_str().unwrap()
+    ]));
+    for (clip, expect_variable) in [(&even, false), (&drop, true)] {
+        let out = dir.join(format!("out_{expect_variable}"));
+        run(&[
+            "check",
+            clip.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        let json = load_report(&out);
+        assert_eq!(
+            json["timing"]["variable_cadence"],
+            expect_variable,
+            "{}: {json}",
+            clip.display()
+        );
+    }
+}

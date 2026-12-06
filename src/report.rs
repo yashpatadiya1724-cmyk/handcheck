@@ -190,7 +190,13 @@ fn render_html(analyses: &[VideoAnalysis], evidence_sections: &str) -> String {
             0.0
         };
         let source_text = match (a.source_width, a.source_height, a.source_fps) {
-            (Some(w), Some(h), Some(f)) => format!("{w}x{h} @ {f:.1} fps"),
+            (Some(w), Some(h), Some(f)) => match &a.timing {
+                Some(t) if t.variable_cadence => format!(
+                    "{w}x{h} @ {f:.1} fps nominal, {:.1} avg (variable cadence: check timestamps)",
+                    t.avg_fps
+                ),
+                _ => format!("{w}x{h} @ {f:.1} fps"),
+            },
             (Some(w), Some(h), None) => format!("{w}x{h}"),
             _ => String::from("-"),
         };

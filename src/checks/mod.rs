@@ -73,6 +73,50 @@ impl ExplainFrame {
     }
 }
 
+/// Frame-timing summary from container timestamps. Informational: it does not change the verdict,
+/// because variable cadence is common in phone footage and is not necessarily a defect.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimingInfo {
+    pub frames: usize,
+    /// (frames - 1) / (last pts - first pts)
+    pub avg_fps: f64,
+    pub median_interval_secs: f64,
+    pub max_interval_secs: f64,
+    /// Intervals more than 1.5x or less than 0.5x the median.
+    pub irregular_intervals: usize,
+    /// True when more than 2% of intervals are irregular: the nominal fps is not proof of even spacing.
+    pub variable_cadence: bool,
+}
+
+/// Summarise frame spacing from sorted presentation timestamps. `None` if fewer than 3 frames.
+pub fn timing_from_pts(pts: &[f64]) -> Option<TimingInfo> {
+    if pts.len() < 3 {
+        return None;
+    }
+    let mut dts: Vec<f64> = pts.windows(2).map(|w| w[1] - w[0]).collect();
+    let span = pts[pts.len() - 1] - pts[0];
+    if span <= 0.0 {
+        return None;
+    }
+    let max = dts.iter().cloned().fold(0.0_f64, f64::max);
+    let mut sorted = dts.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let median = sorted[sorted.len() / 2];
+    if median <= 0.0 {
+        return None;
+    }
+    dts.retain(|d| *d > 1.5 * median || *d < 0.5 * median);
+    let irregular = dts.len();
+    Some(TimingInfo {
+        frames: pts.len(),
+        avg_fps: (pts.len() - 1) as f64 / span,
+        median_interval_secs: median,
+        max_interval_secs: max,
+        irregular_intervals: irregular,
+        variable_cadence: irregular as f64 / (pts.len() - 1) as f64 > 0.02,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoAnalysis {
     pub file: String,
@@ -84,6 +128,8 @@ pub struct VideoAnalysis {
     pub source_height: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_fps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<TimingInfo>,
     pub checks: CheckRanges,
     pub duplicate_of: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -842,6 +888,7 @@ impl<'a> StreamingAnalyzer<'a> {
             source_width: None,
             source_height: None,
             source_fps: None,
+            timing: None,
             checks,
             duplicate_of: Vec::new(),
             stream_mismatch: None,
@@ -1182,6 +1229,38 @@ fn compute_verdict(
 }
 
 #[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    #[test]
+    fn even_spacing_is_not_variable() {
+        let pts: Vec<f64> = (0..30).map(|i| i as f64 / 30.0).collect();
+        let t = timing_from_pts(&pts).unwrap();
+        assert!(!t.variable_cadence);
+        assert!((t.avg_fps - 30.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn dropped_frames_are_variable_with_lower_average() {
+        // 30 fps clock, every fifth frame dropped (offset 2): 24 frames over ~1 s.
+        let pts: Vec<f64> = (0..30)
+            .filter(|n| n % 5 != 2)
+            .map(|n| n as f64 / 30.0)
+            .collect();
+        let t = timing_from_pts(&pts).unwrap();
+        assert!(t.variable_cadence);
+        assert!(t.irregular_intervals >= 5);
+        assert!(t.avg_fps < 28.0);
+        assert!(t.max_interval_secs > 1.9 / 30.0);
+    }
+
+    #[test]
+    fn too_few_frames_gives_none() {
+        assert!(timing_from_pts(&[0.0, 0.1]).is_none());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1246,6 +1325,7 @@ mod tests {
             source_width: Some(w),
             source_height: Some(h),
             source_fps: Some(fps),
+            timing: None,
             checks: CheckRanges {
                 blur: vec![],
                 darkness: vec![],
@@ -1316,6 +1396,7 @@ mod tests {
             source_width: Some(w),
             source_height: Some(h),
             source_fps: Some(fps),
+            timing: None,
             checks: CheckRanges {
                 blur: vec![],
                 darkness: vec![],

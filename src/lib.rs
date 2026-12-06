@@ -106,6 +106,10 @@ pub fn analyze_single_file_with_options(
     analysis.source_height = Some(meta.source_height);
     analysis.source_fps = meta.source_fps;
     analysis.source_path = Some(path.to_path_buf());
+    match ffmpeg::probe_packet_pts(path) {
+        Ok(pts) => analysis.timing = checks::timing_from_pts(&pts),
+        Err(e) => eprintln!("Warning: frame timing not read for {}: {e}", analysis.file),
+    }
     Ok(analysis)
 }
 
