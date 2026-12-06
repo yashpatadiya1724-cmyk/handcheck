@@ -166,6 +166,7 @@ pub fn run_check_with(
     run_check_inner(input, out_dir, cfg, opts)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_check_batch(
     input: &Path,
     out_dir: &Path,

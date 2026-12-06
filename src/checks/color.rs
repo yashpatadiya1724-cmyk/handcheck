@@ -137,10 +137,7 @@ mod tests {
     use super::*;
 
     fn flat(r: u8, g: u8, b: u8) -> Vec<u8> {
-        std::iter::repeat([r, g, b])
-            .take(64 * 36)
-            .flatten()
-            .collect()
+        std::iter::repeat_n([r, g, b], 64 * 36).flatten().collect()
     }
 
     #[test]

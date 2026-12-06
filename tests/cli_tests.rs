@@ -286,6 +286,9 @@ fn cli_flags_truncated_file_tail() {
         src,
         "-pix_fmt",
         "yuv420p",
+        // moov atom first, so a byte-truncated file still has its index.
+        "-movflags",
+        "+faststart",
         full.to_str().unwrap()
     ]));
     let bytes = fs::read(&full).unwrap();
