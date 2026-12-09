@@ -378,3 +378,292 @@ fn cli_reports_variable_cadence_when_frames_are_dropped() {
         );
     }
 }
+
+// ---- gate command -------------------------------------------------------------------------
+
+fn read_gate_json(path: &Path) -> serde_json::Value {
+    let raw = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    serde_json::from_str(&raw).expect("gate.json is valid JSON")
+}
+
+fn reason_codes(v: &serde_json::Value, severity: &str) -> Vec<String> {
+    v["reasons"]
+        .as_array()
+        .expect("reasons array")
+        .iter()
+        .filter(|r| r["severity"] == severity)
+        .map(|r| r["code"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn cli_gate_accepts_clean_and_rejects_dark() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = work_dir("gate_basic");
+    let clean = dir.join("clean.mp4");
+    let dark = dir.join("dark.mp4");
+    gen_moving(&clean, "320x240");
+    gen_black(&dark);
+
+    let out_ok = dir.join("out_ok");
+    let ok = run(&[
+        "gate",
+        clean.to_str().unwrap(),
+        "--out",
+        out_ok.to_str().unwrap(),
+    ]);
+    assert_eq!(ok.status.code(), Some(0), "clean episode must exit 0");
+    let v = read_gate_json(&out_ok.join("gate.json"));
+    assert_eq!(v["verdict"], "ACCEPT");
+    assert!(reason_codes(&v, "reject").is_empty());
+    assert!(String::from_utf8_lossy(&ok.stdout).contains("[ACCEPT]"));
+
+    let out_bad = dir.join("out_bad");
+    let bad = run(&[
+        "gate",
+        dark.to_str().unwrap(),
+        "--out",
+        out_bad.to_str().unwrap(),
+    ]);
+    assert_eq!(bad.status.code(), Some(2), "dark episode must exit 2");
+    let v = read_gate_json(&out_bad.join("gate.json"));
+    assert_eq!(v["verdict"], "REJECT");
+    assert!(reason_codes(&v, "reject").contains(&"DARK".to_string()));
+    let first = &v["reasons"][0];
+    assert!(first["start_secs"].is_number() && first["end_secs"].is_number());
+    assert!(out_bad.join("gate_summary.json").exists());
+    // The gate must not write the normal check reports.
+    assert!(!out_bad.join("report.html").exists());
+}
+
+#[test]
+fn cli_gate_folder_writes_one_json_per_episode_and_exits_2_if_any_reject() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = work_dir("gate_folder");
+    let eps = dir.join("eps");
+    fs::create_dir_all(&eps).unwrap();
+    gen_moving(&eps.join("good.mp4"), "320x240");
+    gen_black(&eps.join("bad.mp4"));
+
+    let out = dir.join("out");
+    let res = run(&[
+        "gate",
+        eps.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(res.status.code(), Some(2));
+    assert_eq!(
+        read_gate_json(&out.join("good").join("gate.json"))["verdict"],
+        "ACCEPT"
+    );
+    assert_eq!(
+        read_gate_json(&out.join("bad").join("gate.json"))["verdict"],
+        "REJECT"
+    );
+    let summary = read_gate_json(&out.join("gate_summary.json"));
+    assert_eq!(summary.as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn cli_gate_config_controls_which_codes_reject() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = work_dir("gate_config");
+    let dark = dir.join("dark.mp4");
+    gen_black(&dark);
+    let cfg = dir.join("cfg.toml");
+    fs::write(&cfg, "[gate]\nreject_on = []\n").unwrap();
+
+    let out = dir.join("out");
+    let res = run(&[
+        "gate",
+        dark.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--config",
+        cfg.to_str().unwrap(),
+    ]);
+    assert_eq!(res.status.code(), Some(0), "nothing configured to reject");
+    let v = read_gate_json(&out.join("gate.json"));
+    assert_eq!(v["verdict"], "ACCEPT");
+    assert!(reason_codes(&v, "warn").contains(&"DARK".to_string()));
+}
+
+#[test]
+fn cli_gate_rejects_unknown_reason_code_in_config() {
+    let dir = work_dir("gate_badcfg");
+    let cfg = dir.join("cfg.toml");
+    fs::write(&cfg, "[gate]\nreject_on = [\"DRAK\"]\n").unwrap();
+    let res = run(&[
+        "gate",
+        dir.join("nope.mp4").to_str().unwrap(),
+        "--config",
+        cfg.to_str().unwrap(),
+    ]);
+    assert_eq!(res.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&res.stderr).contains("DRAK"));
+}
+
+#[test]
+fn cli_gate_flags_format_mismatch_in_lerobot_folder() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = work_dir("gate_lerobot");
+    let cam = dir.join("ds/videos/chunk-000/observation.images.top");
+    fs::create_dir_all(&cam).unwrap();
+    fs::create_dir_all(dir.join("ds/meta")).unwrap();
+    fs::write(dir.join("ds/meta/info.json"), "{}").unwrap();
+    gen_moving(&cam.join("ep0.mp4"), "320x240");
+    gen_moving(&cam.join("ep1.mp4"), "320x240");
+    gen_moving(&cam.join("ep2.mp4"), "160x120");
+
+    let out = dir.join("out");
+    let res = run(&[
+        "gate",
+        dir.join("ds").to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(res.status.code(), Some(2));
+    let v = read_gate_json(&out.join("ep2").join("gate.json"));
+    assert_eq!(v["verdict"], "REJECT");
+    assert!(reason_codes(&v, "reject").contains(&"FORMAT_MISMATCH".to_string()));
+    assert_eq!(
+        read_gate_json(&out.join("ep0").join("gate.json"))["verdict"],
+        "ACCEPT"
+    );
+}
+
+fn gen_moving_secs(path: &Path, size: &str, secs: u32) {
+    let src = format!("testsrc2=size={size}:rate=15:duration={secs}");
+    let p = path.to_str().unwrap();
+    assert!(
+        ffmpeg_ok(&["-f", "lavfi", "-i", &src, "-pix_fmt", "yuv420p", p]),
+        "failed to generate {p}"
+    );
+}
+
+#[test]
+fn cli_gate_rejects_dropped_frames_and_accepts_even_clip() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = work_dir("gate_dropped");
+    let even = dir.join("even.mp4");
+    let drop = dir.join("dropped.mp4");
+    let src = "testsrc2=size=160x90:rate=30:duration=3";
+    assert!(ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        src,
+        "-pix_fmt",
+        "yuv420p",
+        even.to_str().unwrap()
+    ]));
+    // Remove two consecutive frames out of every ten: each gap is three frame intervals.
+    assert!(ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        src,
+        "-vf",
+        "select=not(between(mod(n\\,10)\\,3\\,4))",
+        "-fps_mode",
+        "vfr",
+        "-bf",
+        "0",
+        "-pix_fmt",
+        "yuv420p",
+        drop.to_str().unwrap()
+    ]));
+
+    let out_even = dir.join("out_even");
+    let ok = run(&[
+        "gate",
+        even.to_str().unwrap(),
+        "--out",
+        out_even.to_str().unwrap(),
+    ]);
+    assert_eq!(ok.status.code(), Some(0), "even clip must be accepted");
+    assert!(reason_codes(&read_gate_json(&out_even.join("gate.json")), "reject").is_empty());
+
+    let out_drop = dir.join("out_drop");
+    let bad = run(&[
+        "gate",
+        drop.to_str().unwrap(),
+        "--out",
+        out_drop.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        bad.status.code(),
+        Some(2),
+        "clip with gaps must be rejected"
+    );
+    let v = read_gate_json(&out_drop.join("gate.json"));
+    assert!(reason_codes(&v, "reject").contains(&"DROPPED_FRAMES".to_string()));
+    let gap = v["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["code"] == "DROPPED_FRAMES")
+        .unwrap();
+    assert!(gap["end_secs"].as_f64().unwrap() > gap["start_secs"].as_f64().unwrap());
+}
+
+#[test]
+fn cli_gate_flags_desync_between_cameras_of_one_episode() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = work_dir("gate_desync");
+    let top = dir.join("ds/videos/chunk-000/observation.images.top");
+    let wrist = dir.join("ds/videos/chunk-000/observation.images.wrist");
+    fs::create_dir_all(&top).unwrap();
+    fs::create_dir_all(&wrist).unwrap();
+    fs::create_dir_all(dir.join("ds/meta")).unwrap();
+    fs::write(dir.join("ds/meta/info.json"), "{}").unwrap();
+    // Episode 0: wrist camera is 1s shorter. Episode 1: both cameras are 3s.
+    gen_moving_secs(&top.join("episode_000000.mp4"), "320x240", 3);
+    gen_moving_secs(&wrist.join("episode_000000.mp4"), "320x240", 2);
+    gen_moving_secs(&top.join("episode_000001.mp4"), "320x240", 3);
+    gen_moving_secs(&wrist.join("episode_000001.mp4"), "320x240", 3);
+
+    let out = dir.join("out");
+    let res = run(&[
+        "gate",
+        dir.join("ds").to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(res.status.code(), Some(2));
+    let summary = read_gate_json(&out.join("gate_summary.json"));
+    let rows = summary.as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    let desynced: Vec<&str> = rows
+        .iter()
+        .filter(|r| {
+            r["reject_codes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == "STREAM_DESYNC")
+        })
+        .map(|r| r["episode"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        desynced.len(),
+        2,
+        "only episode 0 is desynced: {desynced:?}"
+    );
+    assert!(desynced.iter().all(|e| e.contains("episode_000000")));
+    let ok: Vec<_> = rows.iter().filter(|r| r["verdict"] == "ACCEPT").collect();
+    assert_eq!(ok.len(), 2);
+}

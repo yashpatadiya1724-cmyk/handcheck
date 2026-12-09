@@ -64,3 +64,25 @@ min_sharpness_ratio = 0.50
 # Usable fraction (usable_seconds / duration) thresholds for PASS / REVIEW / FAIL.
 pass_min_usable_ratio = 0.85
 review_min_usable_ratio = 0.50
+
+[gate]
+# Reason codes that cause `handcheck gate` to REJECT an episode.
+# Valid: DARK, OVEREXPOSED, FROZEN, CORRUPT_FRAMES, FORMAT_MISMATCH, DROPPED_FRAMES, STREAM_DESYNC.
+# Anything else detected is listed as a warning and does not change the verdict.
+# FROZEN is left out by default: the idle check is about 71% precise on the project's own truth set.
+reject_on = ["DARK", "OVEREXPOSED", "CORRUPT_FRAMES", "FORMAT_MISMATCH", "DROPPED_FRAMES", "STREAM_DESYNC"]
+# A range-based code only rejects when its flagged time adds up to at least this many seconds.
+# Not applied to FORMAT_MISMATCH. These defaults are not validated on real station data.
+min_reject_secs = 1.0
+
+[gate.timing]
+# A gap between two frames counts as dropped frames when longer than this many median frame
+# intervals (must be >= 1.5). Variable-rate phone footage can trigger it.
+gap_factor = 2.0
+# DROPPED_FRAMES rejects when the estimated missing frames add up to at least this many.
+reject_dropped_frames = 3
+
+[gate.sync]
+# STREAM_DESYNC when the cameras of one LeRobot episode start or end more than this many
+# frame intervals apart (container timestamps only).
+max_offset_frames = 2.0

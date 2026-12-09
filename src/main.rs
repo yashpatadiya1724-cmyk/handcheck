@@ -7,6 +7,7 @@ use serde::Deserialize;
 
 use handcheck::checks::{TimeRange, Verdict, VideoAnalysis};
 use handcheck::config::Config;
+use handcheck::gate::{run_gate, GateVerdict, Severity};
 use handcheck::{run_check_full, run_check_with, RunOptions};
 
 #[derive(Parser)]
@@ -51,6 +52,21 @@ enum Commands {
         /// Save thumbnails of flagged frames into the report folder (writes frames of your footage to disk).
         #[arg(long, default_value_t = false)]
         evidence: bool,
+    },
+    /// Station accept/reject gate: ACCEPT or REJECT per video, with reject reason codes.
+    /// Exit code 0 = all ACCEPT, 2 = at least one REJECT, 1 = runtime error.
+    Gate {
+        /// Path to an episode video or a folder of episode videos
+        input: PathBuf,
+        /// Output directory for gate.json (one per episode) and gate_summary.json
+        #[arg(long, default_value = "report")]
+        out: PathBuf,
+        /// Optional path to config.toml (see the [gate] section)
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Check per-camera resolution and FPS consistency across episodes (auto-enabled for LeRobot datasets with meta/info.json)
+        #[arg(long, default_value_t = false)]
+        lerobot: bool,
     },
     /// Evaluate HandCheck against a labels.json ground-truth file (skips duplicate check)
     Eval {
@@ -204,6 +220,59 @@ fn main() -> ExitCode {
                         );
                     }
                     if strict && analyses.iter().any(|a| a.verdict != Verdict::Pass) {
+                        return ExitCode::from(2);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("Error: {err:#}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Commands::Gate {
+            input,
+            out,
+            config,
+            lerobot,
+        } => {
+            let cfg = match Config::load(config.as_deref()) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("Error loading config: {err:#}");
+                    return ExitCode::from(1);
+                }
+            };
+            match run_gate(&input, &out, &cfg, lerobot) {
+                Ok(reports) => {
+                    for r in &reports {
+                        let mut codes: Vec<&str> = r
+                            .reasons
+                            .iter()
+                            .filter(|x| x.severity == Severity::Reject)
+                            .map(|x| x.code.as_str())
+                            .collect();
+                        codes.dedup();
+                        let warns = r
+                            .reasons
+                            .iter()
+                            .filter(|x| x.severity == Severity::Warn)
+                            .count();
+                        let verdict = match r.verdict {
+                            GateVerdict::Accept => "ACCEPT",
+                            GateVerdict::Reject => "REJECT",
+                        };
+                        println!(
+                            "[{verdict}] {} | reject: {} | warnings: {warns}",
+                            r.episode,
+                            if codes.is_empty() {
+                                "none".to_string()
+                            } else {
+                                codes.join(", ")
+                            }
+                        );
+                    }
+                    if reports.iter().any(|r| r.verdict == GateVerdict::Reject) {
                         return ExitCode::from(2);
                     }
                     ExitCode::SUCCESS
