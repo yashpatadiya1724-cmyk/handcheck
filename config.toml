@@ -64,3 +64,13 @@ min_sharpness_ratio = 0.50
 # Usable fraction (usable_seconds / duration) thresholds for PASS / REVIEW / FAIL.
 pass_min_usable_ratio = 0.85
 review_min_usable_ratio = 0.50
+
+[gate]
+# Reason codes that cause `handcheck gate` to REJECT an episode.
+# Valid: DARK, OVEREXPOSED, FROZEN, CORRUPT_FRAMES, FORMAT_MISMATCH.
+# Anything else detected is listed as a warning and does not change the verdict.
+# FROZEN is left out by default: the idle check is about 71% precise on the project's own truth set.
+reject_on = ["DARK", "OVEREXPOSED", "CORRUPT_FRAMES", "FORMAT_MISMATCH"]
+# A range-based code only rejects when its flagged time adds up to at least this many seconds.
+# Not applied to FORMAT_MISMATCH. These defaults are not validated on real station data.
+min_reject_secs = 1.0

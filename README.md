@@ -53,6 +53,22 @@ cargo build --release
 
 7. **Frame timing (informational):** Reads container packet timestamps (no decoding) and reports the real average fps. If more than 2% of frame intervals differ from the median by over 1.5x or under 0.5x, the HTML Source column and `report.json` (`timing.variable_cadence`) say so, because the nominal fps (`r_frame_rate`) does not prove frames are evenly spaced. It does not change the verdict: variable cadence is common in phone footage and is not always a defect. Thanks to chcbz on Discussion #1 for the test case.
 
+### Station gate: `handcheck gate`
+
+Turns the default checks into one decision per video: `ACCEPT` or `REJECT`, with reason codes.
+
+```bash
+handcheck gate <video_or_folder> --out report/ --config config.toml
+```
+
+- Writes `report/<video>/gate.json` for each video (also `report/gate.json` for a single video) and `report/gate_summary.json`. It does not write the `check` reports.
+- Each reason has `code`, `severity` (`reject` or `warn`), `start_secs` / `end_secs` (`null` for whole-video reasons) and `detail`.
+- Exit code `0` = every video accepted, `2` = at least one rejected, `1` = runtime error or invalid config.
+- Reason codes: `DARK`, `OVEREXPOSED`, `FROZEN`, `CORRUPT_FRAMES`, `FORMAT_MISMATCH` (needs `--lerobot` or a LeRobot folder with `meta/info.json`). `CORRUPT_FRAMES` also covers a truncated tail, which the colour pass does not report separately. Letterboxing is cropped before the checks and is not a reason code.
+- `[gate]` in `config.toml` chooses which codes reject. By default `FROZEN` only warns. A range-based code rejects only when its flagged time adds up to `min_reject_secs` (default 1.0).
+- Each video file is judged on its own. Combining the cameras of one episode, frame-drop gaps and cross-stream sync are not implemented yet.
+- The gate adds no new detection. Its defaults are not validated on real station data.
+
 ### Experimental Checks (OFF by default)
 - `--experimental-blur`: Resolution-independent re-blur sharpness check (off by default; **12.5% recall / 50.0% precision** on the 32-clip truth set at `min_laplacian_var = 17.0`).
 - `--experimental-shake`: Rolling 1-second median-tile MAD shake check (off by default; **16.7% precision / 100.0% recall** on an earlier 16-clip typing truth-set run).

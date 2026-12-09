@@ -2,6 +2,7 @@ pub mod checks;
 pub mod config;
 pub mod evidence;
 pub mod ffmpeg;
+pub mod gate;
 pub mod report;
 
 use std::path::{Path, PathBuf};
@@ -202,13 +203,21 @@ fn run_check_inner(
     cfg: &Config,
     opts: &RunOptions,
 ) -> Result<Vec<VideoAnalysis>> {
+    let analyses = analyze_batch(input, cfg, opts)?;
+    report::write_reports_with(out_dir, &analyses, opts.explain, opts.evidence)?;
+    Ok(analyses)
+}
+
+/// Analyze every video under `input` and return the results without writing any report files.
+/// Shared by `check` (which then writes reports) and `gate` (which writes its own).
+pub fn analyze_batch(input: &Path, cfg: &Config, opts: &RunOptions) -> Result<Vec<VideoAnalysis>> {
     let RunOptions {
         explain,
         experimental_blur,
         experimental_shake,
         skip_duplicates,
         lerobot,
-        evidence,
+        ..
     } = *opts;
     ffmpeg::check_tools()?;
     let files = collect_video_files(input)?;
@@ -259,6 +268,5 @@ fn run_check_inner(
     for a in &mut analyses {
         a.priority = crate::checks::triage_priority(a);
     }
-    report::write_reports_with(out_dir, &analyses, explain, evidence)?;
     Ok(analyses)
 }

@@ -21,6 +21,37 @@ pub fn escape_html(input: &str) -> String {
     out
 }
 
+/// Per-video output folder names, using the same sanitising and de-duplication as
+/// [`write_reports_with`], so every report type lands in the same folder for a given video.
+pub fn episode_dir_names(analyses: &[VideoAnalysis]) -> Vec<String> {
+    let mut used_stems: HashMap<String, usize> = HashMap::new();
+    analyses
+        .iter()
+        .map(|analysis| {
+            let base_stem = Path::new(&analysis.file)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("video")
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>();
+            let count = used_stems.entry(base_stem.clone()).or_insert(0);
+            *count += 1;
+            if *count == 1 {
+                base_stem
+            } else {
+                format!("{base_stem}_{count}")
+            }
+        })
+        .collect()
+}
+
 pub fn write_reports(out_dir: &Path, analyses: &[VideoAnalysis], explain: bool) -> Result<()> {
     write_reports_with(out_dir, analyses, explain, false)
 }
