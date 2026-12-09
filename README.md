@@ -1,10 +1,30 @@
-# HandCheck (v0.1)
+# HandCheck (v0.2)
 
 Offline quality checker written in Rust for first-person (egocentric) robot-training videos.
 
 License: MIT
 
-**Status:** early v0.1, built in public. Works well on obvious problems (dark, overexposed, frozen footage, black borders); blur and shake detection are experimental and not reliable yet. See [Known Limits](#known-limits).
+**Status:** early v0.2, built in public. Works well on obvious problems (dark, overexposed, frozen footage, black borders); blur and shake detection are experimental and not reliable yet. Not yet validated on real collection-station data. See [Known Limits](#known-limits).
+
+## What it is for
+
+Run `handcheck gate` on the collection station right after an episode is recorded. It answers **ACCEPT** or **REJECT**, with reason codes and timestamps, before that episode is counted as good training data. It runs offline on the station: one binary plus `ffmpeg`, nothing uploaded.
+
+```bash
+handcheck gate episode_000123.mp4 --out report/      # exit 0 = ACCEPT, 2 = REJECT
+handcheck gate videos/ --out report/                 # a whole folder, one verdict per video
+./examples/station_gate.sh /data/episodes 5          # gate every new video that appears in a folder
+```
+
+| Catches today | Does not catch |
+| --- | --- |
+| Dark or overexposed video, frozen footage | Bad calibration |
+| Corrupted frames and truncated files | Mislabeled episodes (it does not read task text) |
+| Dropped frames (from container timestamps) | Failed grasps, dropped objects |
+| Cameras of one LeRobot episode that start or end out of step | Joint, gripper or clock-drift problems (it only sees video) |
+| Resolution or fps that differs from the rest of the dataset | Whether the pictures of two cameras truly line up |
+
+**Help wanted:** if you run a collection station, the most useful thing you can do is tell us which defects you actually reject episodes for. [Share your reject list](https://github.com/yashpatadiya1724-cmyk/handcheck/issues/new?template=share-your-reject-list.md). The defaults here are guesses until real station data replaces them.
 
 ## How it works
 
@@ -51,7 +71,7 @@ cargo build --release
 
 6. **Corrupted frames / truncated files:** A separate low-resolution colour pass (2 fps, 64 px wide) flags uniform green frames (a typical decoder or sensor failure, often at the end of a clip), other flat single-colour frames, and clips whose video stream stops decoding well before the container duration. It does **not** detect block pixelation, partial colour corruption or a smudged lens.
 
-7. **Frame timing (informational):** Reads container packet timestamps (no decoding) and reports the real average fps. If more than 2% of frame intervals differ from the median by over 1.5x or under 0.5x, the HTML Source column and `report.json` (`timing.variable_cadence`) say so, because the nominal fps (`r_frame_rate`) does not prove frames are evenly spaced. It does not change the verdict: variable cadence is common in phone footage and is not always a defect. Thanks to chcbz on Discussion #1 for the test case.
+7. **Frame timing (informational):** Reads container packet timestamps (no decoding) and reports the real average fps. If more than 2% of frame intervals differ from the median by over 1.5x or under 0.5x, the HTML Source column and `report.json` (`timing.variable_cadence`) say so, because the nominal fps (`r_frame_rate`) does not prove frames are evenly spaced. It does not change the `check` verdict: variable cadence is common in phone footage and is not always a defect. (`gate` reuses these timestamps for `DROPPED_FRAMES`.) Thanks to chcbz on Discussion #1 for the test case.
 
 ### Station gate: `handcheck gate`
 
