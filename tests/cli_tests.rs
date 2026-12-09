@@ -540,3 +540,130 @@ fn cli_gate_flags_format_mismatch_in_lerobot_folder() {
         "ACCEPT"
     );
 }
+
+fn gen_moving_secs(path: &Path, size: &str, secs: u32) {
+    let src = format!("testsrc2=size={size}:rate=15:duration={secs}");
+    let p = path.to_str().unwrap();
+    assert!(
+        ffmpeg_ok(&["-f", "lavfi", "-i", &src, "-pix_fmt", "yuv420p", p]),
+        "failed to generate {p}"
+    );
+}
+
+#[test]
+fn cli_gate_rejects_dropped_frames_and_accepts_even_clip() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = work_dir("gate_dropped");
+    let even = dir.join("even.mp4");
+    let drop = dir.join("dropped.mp4");
+    let src = "testsrc2=size=160x90:rate=30:duration=3";
+    assert!(ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        src,
+        "-pix_fmt",
+        "yuv420p",
+        even.to_str().unwrap()
+    ]));
+    // Remove two consecutive frames out of every ten: each gap is three frame intervals.
+    assert!(ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        src,
+        "-vf",
+        "select=not(between(mod(n\\,10)\\,3\\,4))",
+        "-fps_mode",
+        "vfr",
+        "-bf",
+        "0",
+        "-pix_fmt",
+        "yuv420p",
+        drop.to_str().unwrap()
+    ]));
+
+    let out_even = dir.join("out_even");
+    let ok = run(&[
+        "gate",
+        even.to_str().unwrap(),
+        "--out",
+        out_even.to_str().unwrap(),
+    ]);
+    assert_eq!(ok.status.code(), Some(0), "even clip must be accepted");
+    assert!(reason_codes(&read_gate_json(&out_even.join("gate.json")), "reject").is_empty());
+
+    let out_drop = dir.join("out_drop");
+    let bad = run(&[
+        "gate",
+        drop.to_str().unwrap(),
+        "--out",
+        out_drop.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        bad.status.code(),
+        Some(2),
+        "clip with gaps must be rejected"
+    );
+    let v = read_gate_json(&out_drop.join("gate.json"));
+    assert!(reason_codes(&v, "reject").contains(&"DROPPED_FRAMES".to_string()));
+    let gap = v["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["code"] == "DROPPED_FRAMES")
+        .unwrap();
+    assert!(gap["end_secs"].as_f64().unwrap() > gap["start_secs"].as_f64().unwrap());
+}
+
+#[test]
+fn cli_gate_flags_desync_between_cameras_of_one_episode() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = work_dir("gate_desync");
+    let top = dir.join("ds/videos/chunk-000/observation.images.top");
+    let wrist = dir.join("ds/videos/chunk-000/observation.images.wrist");
+    fs::create_dir_all(&top).unwrap();
+    fs::create_dir_all(&wrist).unwrap();
+    fs::create_dir_all(dir.join("ds/meta")).unwrap();
+    fs::write(dir.join("ds/meta/info.json"), "{}").unwrap();
+    // Episode 0: wrist camera is 1s shorter. Episode 1: both cameras are 3s.
+    gen_moving_secs(&top.join("episode_000000.mp4"), "320x240", 3);
+    gen_moving_secs(&wrist.join("episode_000000.mp4"), "320x240", 2);
+    gen_moving_secs(&top.join("episode_000001.mp4"), "320x240", 3);
+    gen_moving_secs(&wrist.join("episode_000001.mp4"), "320x240", 3);
+
+    let out = dir.join("out");
+    let res = run(&[
+        "gate",
+        dir.join("ds").to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(res.status.code(), Some(2));
+    let summary = read_gate_json(&out.join("gate_summary.json"));
+    let rows = summary.as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    let desynced: Vec<&str> = rows
+        .iter()
+        .filter(|r| {
+            r["reject_codes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == "STREAM_DESYNC")
+        })
+        .map(|r| r["episode"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        desynced.len(),
+        2,
+        "only episode 0 is desynced: {desynced:?}"
+    );
+    assert!(desynced.iter().all(|e| e.contains("episode_000000")));
+    let ok: Vec<_> = rows.iter().filter(|r| r["verdict"] == "ACCEPT").collect();
+    assert_eq!(ok.len(), 2);
+}

@@ -62,6 +62,86 @@ fn is_reject_code(cfg: &GateConfig, code: &str) -> bool {
     cfg.reject_on.iter().any(|c| c.eq_ignore_ascii_case(code))
 }
 
+fn verdict_of(reasons: &[GateReason]) -> GateVerdict {
+    if reasons.iter().any(|r| r.severity == Severity::Reject) {
+        GateVerdict::Reject
+    } else {
+        GateVerdict::Accept
+    }
+}
+
+/// Key shared by the camera videos of one LeRobot episode: the path with the
+/// `observation.*` camera folder removed. `None` for paths without a camera folder.
+pub fn episode_key(file: &str) -> Option<String> {
+    let parts: Vec<&str> = file.split(['/', '\\']).collect();
+    let cam = parts.iter().position(|p| p.starts_with("observation."))?;
+    let rest: Vec<&str> = parts
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != cam)
+        .map(|(_, p)| *p)
+        .collect();
+    Some(rest.join("/"))
+}
+
+/// Add STREAM_DESYNC to every stream of an episode whose cameras start or end too far apart,
+/// then refresh the verdicts. `reports` and `analyses` must be in the same order.
+pub fn add_sync_reasons(reports: &mut [GateReport], analyses: &[VideoAnalysis], cfg: &GateConfig) {
+    use std::collections::BTreeMap;
+
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, a) in analyses.iter().enumerate() {
+        if a.timing.is_some() {
+            if let Some(key) = episode_key(&a.file) {
+                groups.entry(key).or_default().push(i);
+            }
+        }
+    }
+
+    for (key, idx) in groups {
+        if idx.len() < 2 {
+            continue;
+        }
+        let timings: Vec<_> = idx
+            .iter()
+            .filter_map(|&i| analyses[i].timing.as_ref())
+            .collect();
+        let spread = |f: fn(&crate::checks::TimingInfo) -> f64| {
+            let vals: Vec<f64> = timings.iter().map(|t| f(t)).collect();
+            vals.iter().cloned().fold(f64::MIN, f64::max)
+                - vals.iter().cloned().fold(f64::MAX, f64::min)
+        };
+        let start_spread = spread(|t| t.first_pts_secs);
+        let end_spread = spread(|t| t.last_pts_secs);
+        let interval = timings
+            .iter()
+            .map(|t| t.median_interval_secs)
+            .fold(0.0_f64, f64::max);
+        let limit = cfg.sync.max_offset_frames * interval;
+        if start_spread <= limit && end_spread <= limit {
+            continue;
+        }
+        let severity = if is_reject_code(cfg, "STREAM_DESYNC") {
+            Severity::Reject
+        } else {
+            Severity::Warn
+        };
+        for &i in &idx {
+            reports[i].reasons.push(GateReason {
+                code: "STREAM_DESYNC".to_string(),
+                severity,
+                start_secs: None,
+                end_secs: None,
+                detail: format!(
+                    "{} cameras of {key}: start times differ by {start_spread:.2}s, end times by {end_spread:.2}s (limit {limit:.2}s)",
+                    idx.len()
+                ),
+            });
+            reports[i].verdict = verdict_of(&reports[i].reasons);
+        }
+    }
+}
+
 /// Turn one analysis into a gate decision.
 pub fn evaluate(a: &VideoAnalysis, cfg: &GateConfig) -> GateReport {
     let mut reasons = Vec::new();
@@ -97,6 +177,36 @@ pub fn evaluate(a: &VideoAnalysis, cfg: &GateConfig) -> GateReport {
         }
     }
 
+    if let Some(t) = &a.timing {
+        let min_gap = cfg.timing.gap_factor * t.median_interval_secs;
+        let gaps: Vec<(&TimeRange, u32)> = t
+            .gaps
+            .iter()
+            .filter(|g| g.end_secs - g.start_secs > min_gap)
+            .map(|g| {
+                let missing = ((g.end_secs - g.start_secs) / t.median_interval_secs).round() - 1.0;
+                (g, missing.max(1.0) as u32)
+            })
+            .collect();
+        let total_missing: u32 = gaps.iter().map(|(_, n)| *n).sum();
+        let severity = if is_reject_code(cfg, "DROPPED_FRAMES")
+            && total_missing >= cfg.timing.reject_dropped_frames
+        {
+            Severity::Reject
+        } else {
+            Severity::Warn
+        };
+        for (g, missing) in gaps {
+            reasons.push(GateReason {
+                code: "DROPPED_FRAMES".to_string(),
+                severity,
+                start_secs: Some(g.start_secs),
+                end_secs: Some(g.end_secs),
+                detail: format!("about {missing} frame(s) missing between these timestamps"),
+            });
+        }
+    }
+
     if let Some(detail) = &a.stream_mismatch {
         let severity = if is_reject_code(cfg, "FORMAT_MISMATCH") {
             Severity::Reject
@@ -112,15 +222,9 @@ pub fn evaluate(a: &VideoAnalysis, cfg: &GateConfig) -> GateReport {
         });
     }
 
-    let verdict = if reasons.iter().any(|r| r.severity == Severity::Reject) {
-        GateVerdict::Reject
-    } else {
-        GateVerdict::Accept
-    };
-
     GateReport {
         episode: a.file.clone(),
-        verdict,
+        verdict: verdict_of(&reasons),
         duration_secs: a.duration_secs,
         reasons,
     }
@@ -152,7 +256,8 @@ pub fn run_gate(
         },
     )?;
 
-    let reports: Vec<GateReport> = analyses.iter().map(|a| evaluate(a, &cfg.gate)).collect();
+    let mut reports: Vec<GateReport> = analyses.iter().map(|a| evaluate(a, &cfg.gate)).collect();
+    add_sync_reasons(&mut reports, &analyses, &cfg.gate);
 
     fs::create_dir_all(out_dir)
         .with_context(|| format!("Failed to create output directory: {}", out_dir.display()))?;
@@ -303,5 +408,155 @@ mod tests {
         let r = evaluate(&analysis(c, Some("x")), &cfg);
         assert_eq!(r.verdict, GateVerdict::Accept);
         assert_eq!(r.reasons.len(), 3);
+    }
+
+    fn timing(
+        median: f64,
+        first: f64,
+        last: f64,
+        gaps: Vec<TimeRange>,
+    ) -> crate::checks::TimingInfo {
+        crate::checks::TimingInfo {
+            frames: 100,
+            avg_fps: 1.0 / median,
+            median_interval_secs: median,
+            max_interval_secs: median,
+            irregular_intervals: gaps.len(),
+            variable_cadence: !gaps.is_empty(),
+            first_pts_secs: first,
+            last_pts_secs: last,
+            gaps,
+        }
+    }
+
+    fn with_timing(file: &str, t: crate::checks::TimingInfo) -> VideoAnalysis {
+        let mut a = analysis(empty(), None);
+        a.file = file.into();
+        a.timing = Some(t);
+        a
+    }
+
+    #[test]
+    fn many_missing_frames_reject_and_few_only_warn() {
+        let m = 0.1;
+        // Three gaps of 3 intervals = 2 missing frames each = 6 missing.
+        let many = timing(
+            m,
+            0.0,
+            10.0,
+            vec![range(1.0, 1.3), range(3.0, 3.3), range(5.0, 5.3)],
+        );
+        let r = evaluate(&with_timing("a.mp4", many), &GateConfig::default());
+        assert_eq!(r.verdict, GateVerdict::Reject);
+        assert_eq!(r.reasons.len(), 3);
+        assert!(r.reasons.iter().all(|x| x.code == "DROPPED_FRAMES"));
+
+        // One gap of 3 intervals = 2 missing frames, below the default of 3.
+        let few = timing(m, 0.0, 10.0, vec![range(1.0, 1.3)]);
+        let r = evaluate(&with_timing("a.mp4", few), &GateConfig::default());
+        assert_eq!(r.verdict, GateVerdict::Accept);
+        assert_eq!(r.reasons[0].severity, Severity::Warn);
+    }
+
+    #[test]
+    fn gap_below_gap_factor_is_ignored() {
+        // 1.8 intervals: recorded by the analysis (>1.5x) but under the default factor of 2.0.
+        let t = timing(0.1, 0.0, 10.0, vec![range(1.0, 1.18)]);
+        let r = evaluate(&with_timing("a.mp4", t), &GateConfig::default());
+        assert!(r.reasons.is_empty());
+    }
+
+    #[test]
+    fn episode_key_removes_only_the_camera_folder() {
+        assert_eq!(
+            episode_key("videos/chunk-000/observation.images.top/episode_000000.mp4").as_deref(),
+            Some("videos/chunk-000/episode_000000.mp4")
+        );
+        assert_eq!(
+            episode_key("videos\\chunk-000\\observation.images.wrist\\episode_000000.mp4")
+                .as_deref(),
+            Some("videos/chunk-000/episode_000000.mp4")
+        );
+        assert_eq!(episode_key("clips/a.mp4"), None);
+    }
+
+    fn sync_reports(streams: Vec<VideoAnalysis>, cfg: &GateConfig) -> Vec<GateReport> {
+        let mut reports: Vec<GateReport> = streams.iter().map(|a| evaluate(a, cfg)).collect();
+        add_sync_reasons(&mut reports, &streams, cfg);
+        reports
+    }
+
+    const TOP: &str = "videos/chunk-000/observation.images.top/episode_000000.mp4";
+    const WRIST: &str = "videos/chunk-000/observation.images.wrist/episode_000000.mp4";
+
+    #[test]
+    fn aligned_cameras_are_not_desynced() {
+        let cfg = GateConfig::default();
+        let reps = sync_reports(
+            vec![
+                with_timing(TOP, timing(0.1, 0.0, 10.0, vec![])),
+                with_timing(WRIST, timing(0.1, 0.1, 10.1, vec![])),
+            ],
+            &cfg,
+        );
+        assert!(reps
+            .iter()
+            .all(|r| r.verdict == GateVerdict::Accept && r.reasons.is_empty()));
+    }
+
+    #[test]
+    fn start_offset_or_length_difference_rejects_both_streams() {
+        let cfg = GateConfig::default();
+        // Wrist starts 0.5s late (5 frames, limit is 2).
+        let reps = sync_reports(
+            vec![
+                with_timing(TOP, timing(0.1, 0.0, 10.0, vec![])),
+                with_timing(WRIST, timing(0.1, 0.5, 10.0, vec![])),
+            ],
+            &cfg,
+        );
+        assert!(reps.iter().all(|r| r.verdict == GateVerdict::Reject));
+        assert!(reps.iter().all(|r| r.reasons[0].code == "STREAM_DESYNC"));
+        // Wrist ends 3s early.
+        let reps = sync_reports(
+            vec![
+                with_timing(TOP, timing(0.1, 0.0, 10.0, vec![])),
+                with_timing(WRIST, timing(0.1, 0.0, 7.0, vec![])),
+            ],
+            &cfg,
+        );
+        assert!(reps.iter().all(|r| r.verdict == GateVerdict::Reject));
+    }
+
+    #[test]
+    fn single_camera_and_flat_folders_skip_sync() {
+        let cfg = GateConfig::default();
+        let one = sync_reports(vec![with_timing(TOP, timing(0.1, 0.0, 10.0, vec![]))], &cfg);
+        assert!(one[0].reasons.is_empty());
+        let flat = sync_reports(
+            vec![
+                with_timing("a.mp4", timing(0.1, 0.0, 10.0, vec![])),
+                with_timing("b.mp4", timing(0.1, 0.0, 3.0, vec![])),
+            ],
+            &cfg,
+        );
+        assert!(flat.iter().all(|r| r.reasons.is_empty()));
+    }
+
+    #[test]
+    fn desync_only_warns_when_not_in_reject_list() {
+        let cfg = GateConfig {
+            reject_on: vec![],
+            ..GateConfig::default()
+        };
+        let reps = sync_reports(
+            vec![
+                with_timing(TOP, timing(0.1, 0.0, 10.0, vec![])),
+                with_timing(WRIST, timing(0.1, 0.5, 10.0, vec![])),
+            ],
+            &cfg,
+        );
+        assert!(reps.iter().all(|r| r.verdict == GateVerdict::Accept));
+        assert_eq!(reps[0].reasons[0].severity, Severity::Warn);
     }
 }

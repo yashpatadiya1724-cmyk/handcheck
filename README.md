@@ -64,9 +64,11 @@ handcheck gate <video_or_folder> --out report/ --config config.toml
 - Writes `report/<video>/gate.json` for each video (also `report/gate.json` for a single video) and `report/gate_summary.json`. It does not write the `check` reports.
 - Each reason has `code`, `severity` (`reject` or `warn`), `start_secs` / `end_secs` (`null` for whole-video reasons) and `detail`.
 - Exit code `0` = every video accepted, `2` = at least one rejected, `1` = runtime error or invalid config.
-- Reason codes: `DARK`, `OVEREXPOSED`, `FROZEN`, `CORRUPT_FRAMES`, `FORMAT_MISMATCH` (needs `--lerobot` or a LeRobot folder with `meta/info.json`). `CORRUPT_FRAMES` also covers a truncated tail, which the colour pass does not report separately. Letterboxing is cropped before the checks and is not a reason code.
-- `[gate]` in `config.toml` chooses which codes reject. By default `FROZEN` only warns. A range-based code rejects only when its flagged time adds up to `min_reject_secs` (default 1.0).
-- Each video file is judged on its own. Combining the cameras of one episode, frame-drop gaps and cross-stream sync are not implemented yet.
+- Reason codes: `DARK`, `OVEREXPOSED`, `FROZEN`, `CORRUPT_FRAMES`, `FORMAT_MISMATCH` (needs `--lerobot` or a LeRobot folder with `meta/info.json`), `DROPPED_FRAMES`, `STREAM_DESYNC`. `CORRUPT_FRAMES` also covers a truncated tail, which the colour pass does not report separately. Letterboxing is cropped before the checks and is not a reason code.
+- `DROPPED_FRAMES` comes from container packet timestamps (no decoding): a gap longer than `gap_factor` (default 2.0) median frame intervals counts as missing frames, estimated from the gap length. It rejects when the estimate adds up to `reject_dropped_frames` (default 3), otherwise it warns. Variable-rate phone footage can trigger it, so check it before relying on it.
+- `STREAM_DESYNC` applies to LeRobot-style paths (`.../observation.<camera>/episode_N.mp4`). The videos of one episode are grouped by removing the camera folder. If their first or last timestamps differ by more than `max_offset_frames` (default 2.0) frame intervals, every stream of that episode gets the reason. It compares container timestamps only, not whether the pictures actually line up. Flat folders and single-camera episodes are skipped.
+- `[gate]` in `config.toml` chooses which codes reject (`[gate.timing]` and `[gate.sync]` set the limits above). By default `FROZEN` only warns. A range-based code (`DARK`, `OVEREXPOSED`, `CORRUPT_FRAMES`) rejects only when its flagged time adds up to `min_reject_secs` (default 1.0).
+- Apart from `STREAM_DESYNC`, each video file is judged on its own: the verdicts of an episode's cameras are not merged into one episode verdict. Joint data, calibration and task text are not read.
 - The gate adds no new detection. Its defaults are not validated on real station data.
 
 ### Experimental Checks (OFF by default)

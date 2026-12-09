@@ -86,7 +86,19 @@ pub struct TimingInfo {
     pub irregular_intervals: usize,
     /// True when more than 2% of intervals are irregular: the nominal fps is not proof of even spacing.
     pub variable_cadence: bool,
+    /// Presentation time of the first and last packet. Used to compare streams of one episode.
+    #[serde(default)]
+    pub first_pts_secs: f64,
+    #[serde(default)]
+    pub last_pts_secs: f64,
+    /// Intervals longer than 1.5x the median, as the time between the two frames around the gap
+    /// (first `MAX_STORED_GAPS` only). Used by `gate` to estimate dropped frames.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<TimeRange>,
 }
+
+/// Cap on the gaps kept per video, so variable-rate footage cannot bloat the reports.
+const MAX_STORED_GAPS: usize = 500;
 
 /// Summarise frame spacing from sorted presentation timestamps. `None` if fewer than 3 frames.
 pub fn timing_from_pts(pts: &[f64]) -> Option<TimingInfo> {
@@ -105,6 +117,15 @@ pub fn timing_from_pts(pts: &[f64]) -> Option<TimingInfo> {
     if median <= 0.0 {
         return None;
     }
+    let gaps: Vec<TimeRange> = pts
+        .windows(2)
+        .filter(|w| w[1] - w[0] > 1.5 * median)
+        .take(MAX_STORED_GAPS)
+        .map(|w| TimeRange {
+            start_secs: w[0],
+            end_secs: w[1],
+        })
+        .collect();
     dts.retain(|d| *d > 1.5 * median || *d < 0.5 * median);
     let irregular = dts.len();
     Some(TimingInfo {
@@ -114,6 +135,9 @@ pub fn timing_from_pts(pts: &[f64]) -> Option<TimingInfo> {
         max_interval_secs: max,
         irregular_intervals: irregular,
         variable_cadence: irregular as f64 / (pts.len() - 1) as f64 > 0.02,
+        first_pts_secs: pts[0],
+        last_pts_secs: pts[pts.len() - 1],
+        gaps,
     })
 }
 

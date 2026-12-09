@@ -25,6 +25,8 @@ pub const GATE_CODES: &[&str] = &[
     "FROZEN",
     "CORRUPT_FRAMES",
     "FORMAT_MISMATCH",
+    "DROPPED_FRAMES",
+    "STREAM_DESYNC",
 ];
 
 /// Settings for the station accept/reject gate (`handcheck gate`).
@@ -36,6 +38,46 @@ pub struct GateConfig {
     /// A range-based code only rejects when its flagged time adds up to at least this many seconds.
     /// Shorter flags are still listed, as warnings. Does not apply to FORMAT_MISMATCH.
     pub min_reject_secs: f64,
+    pub timing: GateTimingConfig,
+    pub sync: GateSyncConfig,
+}
+
+/// Dropped-frame detection from container timestamps (`[gate.timing]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GateTimingConfig {
+    /// A gap between two frames counts as dropped frames when it is longer than this many
+    /// median frame intervals. Must be >= 1.5 (the smallest gap the analysis records).
+    pub gap_factor: f64,
+    /// DROPPED_FRAMES rejects when the estimated missing frames add up to at least this many.
+    /// Fewer are listed as warnings.
+    pub reject_dropped_frames: u32,
+}
+
+impl Default for GateTimingConfig {
+    fn default() -> Self {
+        Self {
+            gap_factor: 2.0,
+            reject_dropped_frames: 3,
+        }
+    }
+}
+
+/// Sync between the camera streams of one episode (`[gate.sync]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GateSyncConfig {
+    /// STREAM_DESYNC when the cameras of one episode start or end more than this many frame
+    /// intervals apart.
+    pub max_offset_frames: f64,
+}
+
+impl Default for GateSyncConfig {
+    fn default() -> Self {
+        Self {
+            max_offset_frames: 2.0,
+        }
+    }
 }
 
 impl Default for GateConfig {
@@ -43,11 +85,20 @@ impl Default for GateConfig {
         Self {
             // FROZEN is a warning by default: the idle check is about 71% precise on the
             // project's own truth set, so it should not discard an episode by itself.
-            reject_on: ["DARK", "OVEREXPOSED", "CORRUPT_FRAMES", "FORMAT_MISMATCH"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
+            reject_on: [
+                "DARK",
+                "OVEREXPOSED",
+                "CORRUPT_FRAMES",
+                "FORMAT_MISMATCH",
+                "DROPPED_FRAMES",
+                "STREAM_DESYNC",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
             min_reject_secs: 1.0,
+            timing: GateTimingConfig::default(),
+            sync: GateSyncConfig::default(),
         }
     }
 }
@@ -218,6 +269,14 @@ impl Config {
         anyhow::ensure!(
             self.gate.min_reject_secs >= 0.0,
             "gate.min_reject_secs must be >= 0"
+        );
+        anyhow::ensure!(
+            self.gate.timing.gap_factor >= 1.5,
+            "gate.timing.gap_factor must be >= 1.5"
+        );
+        anyhow::ensure!(
+            self.gate.sync.max_offset_frames >= 0.0,
+            "gate.sync.max_offset_frames must be >= 0"
         );
         for code in &self.gate.reject_on {
             anyhow::ensure!(
